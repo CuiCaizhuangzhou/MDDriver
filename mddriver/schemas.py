@@ -231,7 +231,7 @@ class AgvControlRequest(Doc):
 
 # ---------------------------------------------------------------------------------------------- task queue requests
 class CurrentStationTaskRequest(Doc):
-    """提交路径指定的当前工位程序。沿用队列、设备联锁和标定逻辑，不写 IntIn2 或 IntIn3。"""
+    """提交路径指定的LM1 装配程序。沿用队列、设备联锁和标定逻辑，不写 IntIn2 或 IntIn3。"""
 
     model_config = ConfigDict(json_schema_extra={"examples": [{"confirmed": True, "request_id": "work-001"}]})
     confirmed: bool = Confirmed
@@ -475,6 +475,27 @@ class QueuedTaskView(Reply):
     message: str
 
 
+class TighteningAttempt(Reply):
+    point: int = Field(description="螺钉序号，从 1 开始。")
+    seq: int = Field(description="本轮拧紧尝试顺序，含重试。")
+    ok: bool
+    result: str
+    torque: float | None = Field(description="拧紧结束时实测扭矩，N·m。")
+    target: float | None = Field(description="目标扭矩，N·m。")
+    angle: float | None
+
+
+class JobDriverView(Reply):
+    enabled: bool
+    status: str
+    busy: bool | None
+    uncertain: bool | None
+    phase: str = Field(description="E350 握手阶段。")
+    action: str | None
+    note: str
+    latest: TighteningAttempt | None = Field(description="本轮最近一次关联的自动拧紧结果。")
+
+
 class JobProgressView(Reply):
     task_id: str | None
     program_id: Literal[15, 16, 17]
@@ -492,7 +513,10 @@ class JobProgressView(Reply):
     total: int
     action: str
     action_index: int | None = Field(description="统一的螺钉动作索引 0–3。背板原始动作码 1–4 见 io。")
-    attempts: list[dict[str, Any]] = Field(description="本轮已关联的 E350 自动拧紧记录，含重试。")
+    calibration: Literal["unknown", "initializing", "calibrating", "completed", "skipped"]
+    calibration_required: bool | None = Field(description="本轮下发的 BitIn12，旁路监视时未知。")
+    driver: JobDriverView | None
+    attempts: list[TighteningAttempt] = Field(description="本轮已关联的 E350 自动拧紧记录，含重试。")
     finished: list[int] = Field(description="已拧完的序号，从 1 开始。")
     passed: list[int] = Field(description="已核对合格的序号，从 1 开始。")
 
@@ -531,6 +555,7 @@ class TaskQueueResponse(Reply):
 
 
 class TaskItemResponse(Reply):
+    job_progress: JobProgressView | None = None
     task: QueuedTaskView
     paused: bool
     pause_reason: str | None

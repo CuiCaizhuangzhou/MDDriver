@@ -5,7 +5,16 @@ from .job_progress import PROGRAMS, JobProgress
 
 def demo_frames(program: int) -> list[dict]:
     spec = PROGRAMS[program]
-    job = JobProgress(program, None, None, lambda: None)
+    driver = {
+        "enabled": True,
+        "status": "就绪",
+        "phase": "ready",
+        "busy": False,
+        "action": None,
+        "uncertain": False,
+        "note": "模拟电批",
+    }
+    job = JobProgress(program, None, None, lambda: None, calibration_required=True, driver_state=driver.copy)
     frames = []
     elapsed = 0
 
@@ -17,10 +26,12 @@ def demo_frames(program: int) -> list[dict]:
         job.observe(reading, stopped=stopped)
         frames.append({**job.view, "elapsed": elapsed})
 
+    for code in (10, 100, 102):
+        emit((code,) + (10,) * (spec.words // 2 - 1), 0 if code == 10 else 2)
     if spec.assembly:
-        emit((0, 0, 0), 0)
-        emit((1, 0, 0), 5)
-        emit((2, 0, 0), 1)
+        emit((0, 10, 10), 0)
+        emit((1, 10, 10), 5)
+        emit((2, 10, 10), 1)
 
     def signal(screw: int, action: int) -> tuple[int, ...]:
         return (3, screw, action) if spec.assembly else (screw, action + 1)
@@ -29,6 +40,7 @@ def demo_frames(program: int) -> list[dict]:
         emit(signal(screw, 0), 4 if spec.assembly and not screw else 1 if elapsed else 0)
         emit(signal(screw, 1), 3)
         for passed in (False, True) if screw == spec.count - 2 else (True,):
+            driver.update(status="拧紧中", phase="running", busy=True, action="tighten")
             emit(signal(screw, 2), 4)
             result = {
                 "torque": (1.205, 1.212, 1.208, 1.218, 1.204, 1.211)[screw] if passed else 0.980,
@@ -37,7 +49,9 @@ def demo_frames(program: int) -> list[dict]:
                 "result": "正常" if passed else "扭矩不足",
                 "ok": passed,
             }
+            driver.update(status=result["result"], phase="done", busy=False)
             job.record(job.current, result, passed)
             emit(signal(screw, 3), 3)
+            driver.update(status="就绪", phase="ready", action=None)
     emit(signal(spec.count - 1, 3), 2, stopped=True)
     return frames

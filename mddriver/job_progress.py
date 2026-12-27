@@ -29,6 +29,8 @@ class JobSpec:
     def decode(self, raw: tuple[int, ...]) -> Reading | None:
         if len(raw) * 2 != self.words:
             return None
+        if raw[0] in (10, 100, 102):
+            return Reading(raw, None, None, None)
         part = raw[0] if self.assembly else None
         if part is not None:
             if part not in range(4):
@@ -37,6 +39,8 @@ class JobSpec:
                 # Before installation, neither zero nor a retained value denotes an active screw.
                 return Reading(raw, part, None, None)
         screw, action = raw[-2:]
+        if 10 in (screw, action):
+            return Reading(raw, part, None, None)
         if not self.assembly:
             action -= 1
         if screw not in range(self.count) or action not in range(4):
@@ -44,6 +48,8 @@ class JobSpec:
         return Reading(raw, part, screw, action)
 
     def labels(self, reading: Reading) -> list[str]:
+        if reading.raw[0] in (10, 100, 102):
+            return [str(reading.raw[0]), *(["待作业"] * (len(reading.raw) - 1))]
         labels = []
         if reading.part is not None:
             labels.append(PART_STEPS[reading.part] + self.part)
@@ -95,13 +101,25 @@ def read_snapshot(client: ModbusClient, program: int) -> Reading | None:
 class JobProgress:
     """One confirmed program start. All writers hold runtime.operation."""
 
-    def __init__(self, program: int, task_id: str | None, baseline: Reading | None, notify: Callable[[], None]):
+    def __init__(
+        self,
+        program: int,
+        task_id: str | None,
+        baseline: Reading | None,
+        notify: Callable[[], None],
+        *,
+        calibration_required: bool | None = None,
+        driver_state: Callable[[], dict] | None = None,
+    ):
         self.program = program
         self.spec = PROGRAMS[program]
         self.task_id = task_id
         self.baseline = baseline
         self.notify = notify
         self.started = monotonic()
+        self.calibration = "unknown"
+        self.calibration_required = calibration_required
+        self.driver_state = driver_state
         self.current: Reading | None = None
         self.attempts: list[dict] = []
         self.passed: set[int] = set()
@@ -117,11 +135,26 @@ class JobProgress:
         spec = self.spec
         action = ""
         if current is not None:
-            if current.action is not None:
+            if current.raw[0] in (10, 100, 102):
+                action = {
+                    "initializing": "初始化，等待作业",
+                    "calibrating": "力控标定中",
+                    "completed": "力控标定完成",
+                    "skipped": "本轮未做力控标定",
+                    "unknown": "标定阶段结束，未确认是否标定",
+                }[self.calibration]
+            elif current.action is not None:
                 action = SCREW_STEPS[current.action]
             elif current.part is not None:
                 action = PART_STEPS[current.part] + spec.part
+            else:
+                action = "等待螺钉动作"
         view = {
+            "calibration": self.calibration,
+            "calibration_required": self.calibration_required,
+            "driver": {**self.driver_state(), "latest": self.attempts[-1] if self.attempts else None}
+            if self.driver_state is not None
+            else None,
             "task_id": self.task_id,
             "program_id": self.program,
             "phase": phase,
@@ -148,6 +181,10 @@ class JobProgress:
             if not initial:
                 self.notify()
 
+    def refresh_driver(self) -> None:
+        if not self.closed:
+            self._update(self.view["phase"], self.view["note"])
+
     def end_unconfirmed(self, note: str) -> None:
         if not self.closed:
             self.closed = True
@@ -167,7 +204,9 @@ class JobProgress:
                 self._update("stale", "两次读取不一致或编码无效，保留上次确认值")
             return False
         if prev is None and not passive:
-            initial = reading.part == 0 or (not self.spec.assembly and reading.raw == (0, 1))
+            initial = (
+                reading.raw[0] in (10, 100) or reading.part == 0 or (not self.spec.assembly and reading.raw == (0, 1))
+            )
             if not initial and (self.baseline is None or reading == self.baseline):
                 if stopped:
                     self.end_unconfirmed("未观察到本轮反馈变化")
@@ -179,6 +218,20 @@ class JobProgress:
             if prev and prev.part == 3 and reading.part != 3:
                 self.end_unconfirmed("装配状态已重置，需核对工件和程序轮次")
                 return False
+            code = reading.raw[0]
+            if code == 10:
+                self.calibration = "initializing"
+            elif code == 100:
+                self.calibration = "calibrating"
+            elif code == 102 and (not prev or prev.raw[0] != 102):
+                prior = prev or self.baseline
+                self.calibration = (
+                    "completed"
+                    if prev and prev.raw[0] == 100
+                    else "skipped"
+                    if prior and prior.raw[0] == 10
+                    else "unknown"
+                )
             self.current = reading
             if point is not None and action != 3:
                 self.passed.discard(point)
@@ -191,14 +244,24 @@ class JobProgress:
                     self.passed.discard(point)
             self.pending = None
         if stopped:
-            if action == 3 and len(self.passed) == self.spec.count and not self.unbound:
+            if (
+                action == 3
+                and len(self.passed) == self.spec.count
+                and not self.unbound
+                and (not self.calibration_required or self.calibration == "completed")
+            ):
                 self.closed = True
                 self._update("completed", "程序已停止，全部螺钉均已核对合格")
             else:
-                self.end_unconfirmed("程序已停止，动作或电批结果未全部确认")
+                if self.calibration_required and self.calibration != "completed":
+                    self.end_unconfirmed("程序已停止，未确认本轮要求的力控标定")
+                else:
+                    self.end_unconfirmed("程序已停止，动作或电批结果未全部确认")
             return False
         if paused:
             self._update("paused", "机器人已暂停，保留当前步骤")
+        elif self.calibration_required and self.calibration == "skipped":
+            self._update("attention", "已要求力控标定，但机器人直接返回 102")
         elif action == 3 and point not in self.passed:
             last = self.attempts[-1] if self.attempts else None
             if last and last["point"] == point and not last["ok"]:

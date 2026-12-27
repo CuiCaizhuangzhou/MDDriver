@@ -108,6 +108,7 @@ class ConnectionTests(unittest.TestCase):
             daemon=True,
         )
         worker.start()
+        self.worker = worker
         self.addCleanup(worker.join)
         self.addCleanup(self.server.shutdown)
         self.origin = f"http://127.0.0.1:{self.server.server_port}"
@@ -452,6 +453,31 @@ class ConnectionTests(unittest.TestCase):
         })
         self.assertEqual(code, 409, result)
         self.assertEqual(self.robot.model.write_log, [])
+
+    def test_new_session_rejection_releases_socket_before_reconnect(self):
+        settings = self.robot_settings(self.configuration()["connection_id"])
+        code, result = self.request("/api/connection", settings)
+        self.assertEqual(code, 200)
+        settings.update(connection_id=result["config"]["connection_id"], reconnect=True)
+        controller = self.server.connection.controller
+        first = controller._session
+        with patch.object(ModbusClient, "read_holding", side_effect=ModbusResponseError("busy")):
+            code, result = self.request("/api/connection", settings)
+        self.assertEqual(code, 502)
+        self.assertFalse(first.connected)
+        self.assertFalse(controller.session_open)
+        self.assertFalse(result["session_connected"])
+        self.assertEqual(self.request("/api/connection", settings)[0], 200)
+        self.assertTrue(controller.session_open)
+
+    def test_server_shutdown_releases_robot_before_outer_context_exit(self):
+        settings = self.robot_settings(self.configuration()["connection_id"])
+        self.assertEqual(self.request("/api/connection", settings)[0], 200)
+        controller = self.server.connection.controller
+        self.server.shutdown()
+        self.worker.join(timeout=3)
+        self.assertFalse(self.worker.is_alive())
+        self.assertFalse(controller.session_open)
 
     def test_communication_error_requires_explicit_reconnect(self):
         initial_id = self.configuration()["connection_id"]

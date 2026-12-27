@@ -80,7 +80,7 @@ POST_SUMMARIES = {
     "/api/agv/navigate": "下发 AGV 站点导航（流程模式下带联锁）",
     "/api/agv/control": "AGV 暂停、恢复、取消导航或清错",
     "/api/tasks": "提交队列任务（program、home、go_lm1、go_lm2、navigate、vision）",
-    **{path: f"提交程序 {pid} 任务（{PROGRAMS[pid].name}，不自动导航）" for path, pid in PROGRAM_SHORTCUTS.items()},
+    **{path: f"提交程序 {pid} 任务（{PROGRAMS[pid].name}，自动前往 LM1）" for path, pid in PROGRAM_SHORTCUTS.items()},
     "/api/tasks/reorder": "调整等待任务顺序",
     "/api/tasks/cancel": "取消等待中的任务",
     "/api/tasks/pause": "暂停任务调度",
@@ -339,8 +339,12 @@ def create_fastapi_app(runtime: MDDriverRuntime) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         to_thread.current_default_thread_limiter().total_tokens = THREAD_TOKENS
-        yield
-        shutdown.set()  # ends open streams so the server can exit
+        try:
+            yield
+        finally:
+            # Uvicorn can re-raise SIGTERM before the outer runtime context exits.
+            shutdown.set()
+            await to_thread.run_sync(runtime.close)
 
     app = FastAPI(title="MDDriver", version="2.0", lifespan=lifespan)
     app.add_middleware(GuardMiddleware, runtime=runtime)

@@ -74,5 +74,5 @@ else
 fi
 
 echo '正在启动 MDDriver。默认工作台为 http://127.0.0.1:8082/tasks，按 Ctrl+C 停止。'
-exec "$python" -E -s -u -m mddriver --managed-api --listen 0.0.0.0 --port 8082 \
+exec "$python" -E -s -u -m mddriver --managed-api --job-progress --listen 0.0.0.0 --port 8082 \
     --robot-config robot.local.toml --agv-config agv.local.toml "$@"

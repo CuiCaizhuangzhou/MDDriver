@@ -98,6 +98,20 @@ class E350Service:
         state = controller.state()
         return state["busy"] or state["uncertain"] or self.handshake.in_cycle()
 
+    def progress_state(self) -> dict:
+        controller = self.controller
+        state = controller.state() if controller else {}
+        handshake = self.handshake.state()
+        return {
+            "enabled": self.enabled,
+            "status": state.get("status", "未启用" if not self.enabled else "未配置"),
+            "busy": state.get("busy"),
+            "uncertain": state.get("uncertain"),
+            "phase": handshake["phase"],
+            "action": handshake["action"],
+            "note": handshake["note"],
+        }
+
     def info(self):
         host, port = self.address or ("", 502)
         return {

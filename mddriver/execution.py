@@ -7,10 +7,17 @@ from typing import TYPE_CHECKING
 
 from .agv import AgvDispatchUnknown, AgvRejected, AgvStatus
 from .job_progress import PROGRAMS as PROGRESS_PROGRAMS, JobProgress
-from .programs import PROGRAMS, validate_int3, validate_program
+from .programs import ASSEMBLY_PROGRAMS, PROGRAMS, validate_int3, validate_program
 from .robot import RobotController, RobotStatus, StartRejected
 from .startup_diagnostics import record_startup
-from .workflow import ACTIVE_NAVIGATION, IDLE_PROGRAM, Navigation, ProgramStopped, WorkflowUnknown
+from .workflow import (
+    ACTIVE_NAVIGATION,
+    ASSEMBLY_IDLE_PROGRAM,
+    IDLE_PROGRAM,
+    Navigation,
+    ProgramStopped,
+    WorkflowUnknown,
+)
 
 if TYPE_CHECKING:
     from .web import Connection, MDDriverRuntime
@@ -47,7 +54,13 @@ class WorkflowExecution:
         workflow.require_robot_stopped(robot)
         navigation = None
         if program.station is not None and vehicle.pose["current_station"] != program.station:
-            navigation, trip = self._move_managed((program.station,), {}, vehicle, robot)
+            navigation, trip = self._move_managed(
+                (program.station,),
+                {},
+                vehicle,
+                robot,
+                idle_program=ASSEMBLY_IDLE_PROGRAM if program_id in ASSEMBLY_PROGRAMS else IDLE_PROGRAM,
+            )
             self._wait_for_arrival(trip)
         self._task_progress(f"正在下发程序 {program_id}")
         result = self._run_program(program_id, validated_int2, validated_int3, force_calibration=force_calibration)
@@ -68,7 +81,7 @@ class WorkflowExecution:
             workflow.require_vehicle_ready(vehicle)
             workflow.require_robot_stopped(robot)
             return {"outcome": "completed", "message": f"AGV 已在 {targets[0]} 并停稳"}, None
-        return self._move_managed(targets, payload, vehicle, robot, require_idle=require_idle)
+        return self._move_managed(targets, payload, vehicle, robot, idle_program=IDLE_PROGRAM if require_idle else None)
 
     def _wait_for_previous_task(self) -> None:
         workflow = self.server.workflow
@@ -134,7 +147,9 @@ class WorkflowExecution:
             workflow.require_robot_stopped(robot)
             if force_calibration:
                 workflow.force_calibration()
-            routes = workflow.prepare_program(PROGRAMS[program_id], int2, robot, vehicle, connection.id, int3)
+            # Internal plan 18 uses the IDLE routes and is not a public task.
+            program = PROGRAMS[IDLE_PROGRAM if program_id == ASSEMBLY_IDLE_PROGRAM else program_id]
+            routes = workflow.prepare_program(program, int2, robot, vehicle, connection.id, int3)
             connection.feedback.save(None)
             track = self.server.progress_enabled and program_id in PROGRESS_PROGRAMS
             baseline = controller.read_job_progress(program_id) if track else None
@@ -143,9 +158,21 @@ class WorkflowExecution:
             elapsed_ms = round((monotonic() - started_at) * 1000)
             workflow.record_start(program_id, result["outcome"], self._workflow_connection())
             if self.server.progress_enabled and result["outcome"] == "started":
+                if track:
+                    # A safe stop alone cannot confirm calibration for these programs.
+                    workflow.calibration_connection = None
                 self.server.progress_connection = connection.id
                 self.server.progress = (
-                    JobProgress(program_id, self._task_id, baseline, self.server.publish_queue) if track else None
+                    JobProgress(
+                        program_id,
+                        self._task_id,
+                        baseline,
+                        self.server.publish_queue,
+                        calibration_required=bool(routes[-1].value),
+                        driver_state=self.server.e350.progress_state if self.server.e350 else None,
+                    )
+                    if track
+                    else None
                 )
                 self.server.publish_queue()
         result.update(program_id=program_id, int2=int2, int3=int3, bool12=routes[-1].value)
@@ -231,7 +258,7 @@ class WorkflowExecution:
         vehicle: AgvStatus,
         robot: RobotStatus,
         *,
-        require_idle: bool = True,
+        idle_program: int | None = IDLE_PROGRAM,
     ) -> tuple[dict, Navigation]:
         workflow = self.server.workflow
         assert workflow is not None
@@ -243,14 +270,14 @@ class WorkflowExecution:
         source = vehicle.pose["current_station"]
         if payload.get("source_id") not in (None, "", source or "SELF_POSITION"):
             raise ValueError("起始站点与 AGV 实时站点不一致")
-        if require_idle and workflow.idle_connection != connection:
-            self._task_progress("正在启动机械臂 IDLE")
-            idle = self._run_program(IDLE_PROGRAM, None)
+        if idle_program is not None and workflow.program_run != (connection, idle_program):
+            self._task_progress(f"正在启动机械臂 IDLE（程序 {idle_program}）")
+            idle = self._run_program(idle_program, None)
             if idle["outcome"] == "unknown":
                 raise WorkflowUnknown(idle["message"])
             if idle["outcome"] != "started":
                 raise StartRejected(idle["message"])
-            self._task_progress("等待机械臂 IDLE 完成")
+            self._task_progress(f"等待机械臂 IDLE 完成（程序 {idle_program}）")
             try:
                 self._wait_for_idle()
             except Exception:
@@ -263,7 +290,7 @@ class WorkflowExecution:
             fresh = agv.read_status()
             robot = self._workflow_robot_status()
             self._check_tool_idle()
-            if workflow.prepare_navigation(robot, fresh, connection, require_idle=require_idle) != source:
+            if workflow.prepare_navigation(robot, fresh, connection, idle_program=idle_program) != source:
                 raise AgvRejected("准备导航期间 AGV 站点发生变化")
             try:
                 result = agv.navigate(

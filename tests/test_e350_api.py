@@ -632,12 +632,20 @@ class E350ApiTests(unittest.TestCase):
         code, receipt = self.call("/api/tasks/program-17", {"confirmed": True})
         self.assertEqual(code, 202, receipt)
         wait_until(lambda: self.model.running and self.server.progress is not None)
+        for code in (10, 100, 102):
+            self.model.progress = (10, 10, 10, code, 10, 10, 10, 10)
+            wait_until(lambda code=code: self.server.progress.view["io"] == [code, 10])
         for screw, torque, passed in [(0, 410, False), *((i, 530, True) for i in range(6))]:
             self.gateway.result_torque = torque
             self.model.progress = (3, 1, 3, screw, 3, 3, 2, 3)
             self.model.coils[32] = True
             self.phase("done")
             self.assertEqual(self.auto.state()["ok"], passed)
+            driver = self.call(receipt["status_url"])[1]["job_progress"]["driver"]
+            self.assertEqual(driver["phase"], "done")
+            self.assertEqual(driver["action"], "tighten")
+            self.assertEqual(driver["latest"]["torque"], torque / 1000)
+            self.assertEqual(driver["latest"]["ok"], passed)
             self.assertEqual(self.server.progress.view["passed"], list(range(1, screw + 1)))
             self.model.progress = (3, 1, 3, screw, 4, 3, 2, 3)
             self.model.coils[32] = False

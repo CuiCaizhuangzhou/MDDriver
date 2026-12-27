@@ -19,7 +19,7 @@
         (job.phase === 'stale' && job.action_index !== 3)) return part + ' · ' + job.note;
     if (job.phase === 'completed') return part + '已完成，全部螺钉合格。';
     if (job.phase === 'paused') return part + '已暂停' + (job.point ? '，第 ' + job.point + ' 颗。' : '。');
-    if (job.phase === 'attention') return part + '第 ' + job.point + ' 颗，' + job.note + '。';
+    if (job.phase === 'attention') return part + ' · ' + job.note + '。';
     if (job.point == null) return job.action + '。';
     const screw = '第 ' + job.point + ' 颗';
     const prefix = job.part_state === 3 ? part + '已装好，' : part + '，';
@@ -59,6 +59,20 @@
         : part + (sample?.fault ? ' · 状态待确认' : sample ? '未运行。' : ' · 等待采集');
       const row = tag('div', '', 'io-row ' + (active ? 'io-active' : 'io-inactive'));
       row.append(tag('span', 'IntOut' + indices.join(', ')), tag('b', raw), tag('span', text));
+      rows.push(row);
+    }
+    if (job) {
+      const calibration = {initializing: '初始化', calibrating: '标定中', completed: '已标定',
+        skipped: '本轮未标定', unknown: '未确认'}[job.calibration];
+      const driver = job.driver;
+      const result = driver?.latest;
+      const torque = n => n == null ? '—' : n.toFixed(3) + ' N·m';
+      const row = tag('div', '', 'io-row');
+      row.append(tag('span', '力控 · ' + calibration),
+        tag('b', '电批 · ' + (driver?.status || '无数据')),
+        tag('span', result ? '最近一次 · 第 ' + result.point + ' 颗 · ' + (result.ok ? 'OK' : 'NG') +
+          ' · ' + result.result + ' · 实测 ' + torque(result.torque) + ' / 目标 ' + torque(result.target)
+          : driver?.note || '暂无本轮拧紧结果'));
       rows.push(row);
     }
     panel.replaceChildren(...rows);

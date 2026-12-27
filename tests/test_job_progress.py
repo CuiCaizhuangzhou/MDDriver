@@ -52,6 +52,25 @@ class ProgressTests(unittest.TestCase):
             for raw in invalid:
                 self.assertIsNone(spec.decode(raw), raw)
 
+    def test_initialization_and_calibration_never_bind_a_screw(self):
+        for pid, spec in PROGRAMS.items():
+            job = JobProgress(pid, None, None, lambda: None)
+            for code, phase in ((10, "initializing"), (102, "skipped"), (102, "skipped")):
+                reading = spec.decode((code,) + (10,) * (spec.words // 2 - 1))
+                self.assertFalse(job.observe(reading))
+                self.assertEqual(job.view["calibration"], phase)
+                self.assertIsNone(job.view["point"])
+            waiting = (3, 0, 10) if spec.assembly else (0, 10)
+            job.observe(spec.decode(waiting))
+            self.assertIsNone(job.view["point"])
+            start = (3, 0, 0) if spec.assembly else (0, 1)
+            job.observe(spec.decode(start))
+            self.assertEqual(job.view["point"], 1)
+            self.assertEqual(job.view["calibration"], "skipped")
+        job = self.new_job()
+        job.observe(BOARD.decode((102, 10)))
+        self.assertEqual(job.view["calibration"], "unknown")
+
     def test_pause_invalid_and_missing_feedback_never_imply_a_pass(self):
         job = self.new_job()
         self.assertFalse(job.observe(ACTIVE, paused=True))
@@ -119,10 +138,14 @@ class ProgressTests(unittest.TestCase):
     def test_demo_values_completion_and_retry(self):
         for pid, total, final in [(15, 2, [3, 1, 3]), (16, 3, [3, 2, 3]), (17, 6, [5, 4])]:
             frames = demo_frames(pid)
-            self.assertEqual(frames[0]["io"], [0, 1] if pid == 17 else [0, 0, 0])
+            self.assertEqual([f["calibration"] for f in frames[:3]], ["initializing", "calibrating", "completed"])
+            self.assertTrue(all(f["point"] is None for f in frames[:3]))
             if pid != 17:
-                self.assertEqual([f["io"] for f in frames[:4]], [[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]])
+                self.assertEqual([f["io"] for f in frames[3:7]], [[0, 10, 10], [1, 10, 10], [2, 10, 10], [3, 0, 0]])
             ng = next(i for i, f in enumerate(frames) if f["phase"] == "attention")
+            self.assertEqual(frames[ng]["driver"]["latest"]["torque"], 0.980)
+            self.assertEqual(frames[ng + 1]["driver"]["phase"], "running")
+            self.assertTrue(frames[ng + 2]["driver"]["latest"]["ok"])
             self.assertEqual(frames[ng]["passed"], frames[ng + 1]["passed"])
             self.assertEqual(frames[ng]["io"], frames[ng + 2]["io"])
             self.assertEqual(frames[ng + 2]["passed"], list(range(1, total)))

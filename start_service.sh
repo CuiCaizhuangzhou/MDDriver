@@ -34,7 +34,7 @@ for feature in webhook e350; do
 done
 
 nohup "$ROOT/.venv/bin/python" -m mddriver \
-  --managed-api --listen 0.0.0.0 --port "$PORT" \
+  --managed-api --job-progress --listen 0.0.0.0 --port "$PORT" \
   --robot-config "$ROOT/robot.local.toml" \
   --agv-config "$ROOT/agv.local.toml" \
   --cameras-config "$ROOT/cameras.json" \

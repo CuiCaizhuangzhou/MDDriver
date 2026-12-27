@@ -691,7 +691,7 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertEqual([program["program_id"] for program in programs], list(range(1, 18)))
         self.assertEqual([p["name"] for p in programs[-3:]], ["电机装配", "导轨装配", "背板锁付"])
         for program in programs[-3:]:
-            self.assertIsNone(program["station"])
+            self.assertEqual(program["station"], "LM1")
             self.assertFalse(program["requires_plate"])
         self.assertEqual(programs[11]["int3_options"], [[1, "开关机拍照"], [2, "stage 放入检测拍照"]])
         self.assertEqual(programs[11]["int3_default"], 1)

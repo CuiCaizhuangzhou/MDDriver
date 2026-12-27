@@ -244,9 +244,6 @@ class Handshake:
             success = (withdrawn and not request and state.get("pickup_ok")) if pickup else (result and result["ok"])
             ok = bool(success and not expired)
             self.feedback(action, ok=ok, busy=False, done=True)
-            if binding is not None:
-                job, reading = binding
-                job.record(reading, result, ok)
             note = (
                 ("认帽转动已停止" if pickup else "合格")
                 if ok
@@ -257,6 +254,11 @@ class Handshake:
             if state.get("history_error") and (ok or expired):
                 note += " · 拧紧历史保存失败"
             self.update(phase="done", note=("OK" if ok else "NG") + " · " + note + "，等待握手归零")
+            if binding is not None:
+                job, reading = binding
+                job.record(reading, result, ok)
+            elif self.runtime.progress:
+                self.runtime.progress.refresh_driver()
             self.clear_after = time.monotonic() + (PICKUP_RESULT_HOLD if pickup else 0)
             self.ack_by = time.monotonic() + ACK_TIMEOUT
 
@@ -301,6 +303,8 @@ class Handshake:
                         job = self.runtime.progress
                         if high == "tighten" and job and not job.closed:
                             binding = job, self.runtime.observe_job(status)
+                        elif job:
+                            job.refresh_driver()
                     elif phase in ("done", "ack_timeout"):
                         # The robot publishes this attempt's result before dropping REQ.
                         # Sample while it still waits for DONE to clear, before the next hole.
@@ -309,6 +313,8 @@ class Handshake:
                         if low >= 2 and time.monotonic() >= self.clear_after:
                             self.feedback(state["action"], done=False, ok=False)
                             self.update(phase="ready", action=None, note="已就绪，等待 REQ 上升沿")
+                            if self.runtime.progress:
+                                self.runtime.progress.refresh_driver()
                         elif high and phase == "done" and time.monotonic() >= self.ack_by:
                             self.update(phase="ack_timeout", note="REQ 归零超时，保留结果，不重复启动")
                         continue

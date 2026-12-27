@@ -107,7 +107,9 @@ class FastApiServerTests(unittest.TestCase):
         self.enterContext(patch.object(agv_module, "_flexiv_amr", fake_amr_sdk))
         inputs = Inputs(pause=5, stop=1)
         self.robot = self.enterContext(
-            FlexivSimulator(route_index=2, run_seconds=60, inputs=inputs, plans_without_route=(1, 2, 12, 15, 16, 17))
+            FlexivSimulator(
+                route_index=2, run_seconds=60, inputs=inputs, plans_without_route=(1, 2, 12, 15, 16, 17, 18)
+            )
         )
         self.vehicle = self.enterContext(SeerSimulator())
         self.hub = FakeCameraHub()
@@ -420,7 +422,7 @@ class FastApiServerTests(unittest.TestCase):
         self.server.webhooks = Webhooks(config)
         path = "/api/tasks/program-15"
         body = {"confirmed": True, "request_id": "cycle-15", "callback_url": url}
-        self.vehicle.model.current_station = "LM4"
+        self.vehicle.model.current_station = "LM1"
         self.assertEqual(self.api("POST", "/api/tasks/pause", {})[0], 200)
         code, receipt = self.api("POST", path, body)
         self.assertEqual(code, 202, receipt)
@@ -446,8 +448,8 @@ class FastApiServerTests(unittest.TestCase):
         self.assertEqual([event["event"] for event in events], ["task.queued", "task.started", "task.completed"])
         self.assertEqual({event["task_id"] for event in events}, {task["id"]})
 
-    def test_assembly_programs_use_the_current_station_and_no_route_registers(self):
-        self.vehicle.model.current_station = "LM4"
+    def test_assembly_programs_use_lm1_and_no_route_registers(self):
+        self.vehicle.model.current_station = "LM1"
         for program_id in (16, 17):
             with self.subTest(program_id=program_id):
                 path = f"/api/tasks/program-{program_id}"
@@ -463,6 +465,78 @@ class FastApiServerTests(unittest.TestCase):
         self.assertEqual([w for w in self.model.writes if w[0] != 4], [(20, (16, 0)), (20, (17, 0))])
         self.assertFalse(any(code == 3051 for code, _ in self.vehicle.model.commands))
         self.assertFalse(any(address >= 220 for _, address, _ in self.model.reads))
+
+    def test_assembly_from_lm2_waits_for_program_18_before_navigation(self):
+        vehicle = self.vehicle.model
+        for pid in (15, 16, 17):
+            with vehicle._lock:
+                vehicle.current_station = "LM2"
+                vehicle.target_id = ""
+                vehicle.task_status = 0
+            code, receipt = self.api("POST", f"/api/tasks/program-{pid}", {"confirmed": True})
+            self.assertEqual(code, 202, receipt)
+            wait_until(lambda: vehicle.target_id == "LM1" or self.model.running)
+            self.assertFalse(vehicle.target_id)
+            self.wait_plan(18)
+            self.end_plan()
+            wait_until(lambda: vehicle.target_id == "LM1")
+            self.assertFalse(self.model.running)
+            with vehicle._lock:
+                vehicle.current_station = "LM1"
+                vehicle.task_status = 4
+                vehicle.is_stop = True
+                vehicle.vx = 0.0
+            self.wait_plan(pid)
+            self.assertTrue(self.model.control_word & (1 << 12))
+            self.end_plan()
+            wait_until(lambda: not self.server.task_queue.has_active)
+        self.assertEqual(
+            [w for w in self.model.writes if w[0] == 20], [(20, (pid, 0)) for pid in (18, 15, 18, 16, 18, 17)]
+        )
+
+    def test_return_to_lm1_requires_calibration_until_observed(self):
+        self.server.progress_enabled = True
+        vehicle = self.vehicle.model
+        vehicle.current_station = "LM2"
+        self.server.workflow.needs_calibration = False
+        self.model.progress = (10,) * 8
+        for pid, expected, sequence in ((15, True, (10, 102)), (16, True, (10, 100, 102)), (17, False, (10, 102))):
+            code, receipt = self.api("POST", f"/api/tasks/program-{pid}", {"confirmed": True})
+            self.assertEqual(code, 202)
+            if pid == 15:
+                first_url = receipt["status_url"]
+                self.wait_plan(18)
+                self.assertFalse(vehicle.target_id)
+                self.end_plan()
+                wait_until(lambda: vehicle.target_id == "LM1")
+                self.assertFalse(self.model.running)
+                with vehicle._lock:
+                    vehicle.current_station = "LM1"
+                    vehicle.task_status = 4
+                    vehicle.is_stop = True
+                    vehicle.vx = 0.0
+            self.wait_plan(pid)
+            self.assertIs(bool(self.model.control_word & (1 << 12)), expected)
+            for value in sequence:
+                values = [10] * 8
+                values[{15: 0, 16: 5, 17: 3}[pid]] = value
+                self.model.progress = tuple(values)
+                wait_until(
+                    lambda pid=pid, value=value: (
+                        (job := self.server.progress)
+                        and job.program == pid
+                        and job.view["io"]
+                        and job.view["io"][0] == value
+                    )
+                )
+            view = self.api("GET", receipt["status_url"])[1]["job_progress"]
+            self.assertEqual(view["calibration"], "completed" if pid == 16 else "skipped")
+            self.assertIsNone(view["point"])
+            self.assertEqual(view["phase"], "attention" if pid == 15 else "running")
+            self.end_plan()
+            wait_until(lambda: not self.server.task_queue.has_active)
+        self.assertEqual(sum(code == 3051 for code, _ in vehicle.commands), 1)
+        self.assertEqual(self.api("GET", first_url)[1]["job_progress"]["program_id"], 15)
 
     def test_station_tasks_wait_for_stop_then_navigate_without_robot_writes(self):
         stations = self.api("GET", "/api/programs")[1]["station_tasks"]
@@ -480,15 +554,17 @@ class FastApiServerTests(unittest.TestCase):
             self.model._running_until = monotonic() + 60
         for station in stations:
             target = station["station"]
+            if target == "LM2":
+                self.model.paused = True
             body = {"kind": station["kind"], "confirmed": True}
             self.assertEqual(self.api("POST", "/api/tasks", {**body, "target_ids": ["LM6"]})[0], 400)
             code, receipt = self.api("POST", "/api/tasks", body)
             self.assertEqual(code, 202, receipt)
             self.assertEqual(receipt["task"]["parameters"], {"target_ids": [target]})
-            if target == "LM1":
-                wait_until(lambda: "等待上一个" in self.api("GET", "/api/tasks")[1]["active"]["message"])
-                self.assertFalse(model.commands)
-                self.end_plan()
+            wait_until(lambda: "等待上一个" in self.api("GET", "/api/tasks")[1]["active"]["message"])
+            self.assertNotEqual(model.target_id, target)
+            self.end_plan()
+            self.model.paused = False
             wait_until(lambda target=target: model.target_id == target)
             self.assertEqual(self.api("GET", receipt["status_url"])[1]["task"]["state"], "running")
             with model._lock:
@@ -599,7 +675,7 @@ class FastApiServerTests(unittest.TestCase):
         self.assertFalse(any(address >= 220 for _, address, _ in self.model.write_log))
 
     def test_force_calibration_at_current_station_overrides_previous_calibration(self):
-        self.vehicle.model.current_station = "LM4"
+        self.vehicle.model.current_station = "LM1"
         # First start auto-calibrates. All remaining starts stay on that same station.
         cases = (
             (15, False, True),

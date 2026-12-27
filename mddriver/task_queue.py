@@ -167,6 +167,7 @@ class QueuedTask:
     callback_url: str | None = field(default=None, repr=False)
     state: str = "queued"
     message: str = "等待调度"
+    job_progress: dict | None = field(default=None, repr=False)
 
     def delivery_info(self) -> dict:
         if not self.callback_url:
@@ -287,7 +288,13 @@ class TaskQueue:
         with self._condition:
             for task in (self._active, *self._pending, *self._history):
                 if task is not None and task.id == task_id:
-                    return {"task": task.view(), "paused": self._paused, "pause_reason": self._pause_reason}
+                    result = {"task": task.view(), "paused": self._paused, "pause_reason": self._pause_reason}
+                    job = self._server.progress
+                    if task.job_progress is not None:
+                        result["job_progress"] = task.job_progress
+                    elif job and job.task_id == task_id:
+                        result["job_progress"] = job.view
+                    return result
         return None
 
     def submit(self, body: dict) -> QueuedTask:
@@ -456,6 +463,9 @@ class TaskQueue:
                 if state == "queued":
                     self._pending.insert(0, result)
                 else:
+                    job = self._server.progress
+                    if job and job.task_id == task.id:
+                        result = replace(result, job_progress=job.view)
                     self._history.append(result)
                 self._active = None
                 if state != "completed":

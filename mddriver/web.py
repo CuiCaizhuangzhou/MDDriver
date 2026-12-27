@@ -410,12 +410,23 @@ class MDDriverRuntime:
             or monotonic() - snapshot["time"] >= 3 * FEEDBACK_INTERVAL
         ):
             snapshot = None
+        monitored = snapshot["job"] if snapshot else None
+        active = self.progress
+        if (
+            monitored
+            and active
+            and not active.closed
+            and active.program == monitored.program
+            and self.progress_connection == self.connection.id
+            and snapshot["time"] >= active.started
+        ):
+            monitored = active
         return {
             "enabled": self.progress_enabled,
             "read_only": self.io_read_only,
             "connected": connected,
             "sample": snapshot["sample"] if snapshot else None,
-            "job_progress": snapshot["job"].view if snapshot and snapshot["job"] else None,
+            "job_progress": monitored.view if monitored else None,
         }
 
     def _observe_io(self, status: RobotStatus | None) -> None:
@@ -449,7 +460,13 @@ class MDDriverRuntime:
         ):
             job = previous
             if not job or job.program != program or job.closed:
-                job = JobProgress(program, None, None, self.publish_queue if self.io_read_only else lambda: None)
+                job = JobProgress(
+                    program,
+                    None,
+                    None,
+                    self.publish_queue if self.io_read_only else lambda: None,
+                    driver_state=self.e350.progress_state if self.e350 else None,
+                )
             start = job.spec.first_output - FIRST_OUTPUT
             reading = job.spec.decode(values[start : start + job.spec.words // 2])
             job.observe(reading, paused=status.paused, passive=True)
@@ -478,7 +495,16 @@ class MDDriverRuntime:
             job.end_unconfirmed("程序或设备状态异常，需核对工件")
         else:
             reading = controller.read_job_progress(job.program)
-            if job.observe(reading, paused=status.paused, stopped=not moving):
+            bind = job.observe(reading, paused=status.paused, stopped=not moving)
+            workflow = self.workflow
+            if (
+                workflow
+                and job.calibration_required
+                and job.calibration == "completed"
+                and workflow.program_run == ((connection.id, self.agv_connection.id), job.program)
+            ):
+                workflow.calibration_connection = connection.id
+            if bind:
                 return job.current
         return None
 
@@ -622,19 +648,21 @@ class MDDriverRuntime:
         self._closed = True
         self.shutdown_event.set()
         try:
-            if self.e350:
-                self.e350.close()
             self._stop_robot_keepalive.set()
-            if self._robot_keepalive_thread is not None:
-                self._robot_keepalive_thread.join()
-            if self.task_queue is not None:
-                self.task_queue.close()
+            try:
+                if self._robot_keepalive_thread is not None:
+                    self._robot_keepalive_thread.join()
+                if self.e350:
+                    self.e350.close()
+                if self.task_queue is not None:
+                    self.task_queue.close()
+            finally:
+                with self.operation:
+                    controller = self.connection.controller
+                    if controller is not None:
+                        controller.disconnect()
             if self.webhooks:
                 self.webhooks.close()
-            with self.operation:
-                controller = self.connection.controller
-                if controller is not None:
-                    controller.disconnect()
             with self.agv_operation:
                 agv = self.agv_connection.controller
                 if agv is not None:

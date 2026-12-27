@@ -43,13 +43,15 @@ Linux 离线包可将上述参数传给 `./start.sh`。仓库的 `start_service.
 
 ### 去 LM1 和去 LM2
 
-在 `GET /api/programs` 的 `station_tasks` 查看工位任务。向 `POST /api/tasks` 提交 `{"kind":"go_lm1","confirmed":true}` 或 `{"kind":"go_lm2","confirmed":true}`。可附带 `request_id` 与 `callback_url`。目标固定，不能传入 `target_ids`。两项任务等待机械臂停稳后直接导航，无需回原点。调度时仍检查设备状态，到站停稳后才完成。普通导航、回 Home 和程序换站继续沿用 IDLE 流程。
+在 `GET /api/programs` 的 `station_tasks` 查看工位任务。向 `POST /api/tasks` 提交 `{"kind":"go_lm1","confirmed":true}` 或 `{"kind":"go_lm2","confirmed":true}`。可附带 `request_id` 与 `callback_url`。目标固定，不能传入 `target_ids`。两项任务等待机械臂停稳后直接导航，无需回原点。调度时仍检查设备状态，到站停稳后才完成。普通导航、回 Home 和其他程序换站继续沿用 IDLE 流程。程序 15、16、17 另见下文。
 
 ### 程序 15
 
 程序 15（电机装配）、16（导轨装配）、17（背板锁付）共用以下规则。专用队列接口分别为 `POST /api/tasks/program-15`、`POST /api/tasks/program-16`、`POST /api/tasks/program-17`。通用接口按实际程序号填写 `program_id`。
 
 通过 `GET /api/job-progress` 读取进度，或订阅 `/api/v1/events` 的 `snapshot.queue.job_progress` 和 `queue` 事件里的 `job_progress`。先匹配 `task_id`，再读取 `phase`、`action`、`screw` 和 `passed`。`finished` 统计动作已结束的螺钉，`passed` 仅包含已匹配合格电批结果的螺钉。两者均使用从 1 开始的序号。原始钉号 `screw` 从 0 开始。队列完成不代表工件合格。详见[作业进度接口](README.md#作业进度接口)。
+
+启用 `--job-progress` 后，任务 `status_url` 也会返回对应的 `job_progress`。用 `calibration_required` 查看是否要求标定，用 `calibration` 区分完成（100 → 102）与跳过（10 → 102）。用 `driver.status` 和 `driver.phase` 查看电批状态，用 `driver.latest` 读取最近一次匹配的 `point`、`ok`、`result`、`torque`、`target`（扭矩单位 N·m）。无数据时允许为空，按 `attempts` 查看重试。
 
 三个程序都支持在任务页勾选「强制启用力控标定」，对应 API 字段 `force_calibration: true`。启用后，即使刚在同一工位标定过，本次启动仍写 `BitIn12=true`。不传或设为 `false` 时沿用自动标定规则。以下以程序 15 为例。
 
@@ -64,7 +66,7 @@ Linux 离线包可将上述参数传给 `./start.sh`。仓库的 `start_service.
 
 仅 `confirmed: true` 必填。建议每次作业使用唯一 `request_id`，重试同一作业时保留原编号。可选 `callback_url` 和 `force_calibration`。专用接口固定使用 `kind=program`、`program_id=15`，请勿额外传入这两个字段、`int2`、`int3` 或导航参数，否则返回 400。通用入口 `POST /api/tasks` 使用 `{"kind":"program","program_id":15,"confirmed":true,"request_id":"work-001-program-15"}`，两种入口共享去重记录。
 
-收到 202 后保存 `task.id` 和 `status_url`，用 GET 查询到 `task.state=completed` 或等待 `task.completed` 回调。队列暂停时任务保持等待。执行前须确认当前工位适合程序 15，AGV 定位有效且已停稳，机械臂已允许远程启动。MDDriver 不会为该程序发起导航。启动时写 `IntIn0=15`，校验 `IntOut0`，按原流程处理 `BitIn12`。不写 `IntIn2` 或 `IntIn3`，两者可能保留旧值。
+收到 202 后保存 `task.id` 和 `status_url`，用 GET 查询到 `task.state=completed` 或等待 `task.completed` 回调。队列暂停时任务保持等待。程序 15、16、17 固定在 LM1。跨站时先执行内部回原程序 18，确认程序结束、机械臂停止且电批空闲后再导航，到站后复核定位、停车及机械臂状态，移动后强制请求力控标定。启动时写 `IntIn0=15`，校验 `IntOut0`，按原流程处理 `BitIn12`。不写 `IntIn2` 或 `IntIn3`，两者可能保留旧值。
 
 如需在队列空闲时立即启动，先用 `GET /api/config` 读取当前 `connection_id` 并确认 `start_allowed=true`，再用 `POST /api/programs/start` 发送 `{"connection_id":101,"confirmed":true,"program_id":15}`，将示例中的 101 换为实际值。直接启动返回 `started` 只表示观察到程序运行。两种下发方式选其一。机器人程序号 15 与 E350 配方槽位相互独立，电批动作仍由已启用的握手和机器人请求位触发。
 

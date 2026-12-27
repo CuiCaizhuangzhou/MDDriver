@@ -151,6 +151,8 @@ class RobotController:
             except ModbusResponseError:
                 if reused:
                     client.unit_id = previous_unit_id
+                else:
+                    client.close()
                 raise
             except BaseException:
                 client.close()

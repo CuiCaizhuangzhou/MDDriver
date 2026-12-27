@@ -11,6 +11,7 @@ from .programs import Program
 from .robot import RobotStatus, StartRejected
 
 IDLE_PROGRAM = 1
+ASSEMBLY_IDLE_PROGRAM = 18
 ACTIVE_NAVIGATION = {1, 2, 3}
 TERMINAL_NAVIGATION = {4, 5, 6}
 
@@ -41,7 +42,6 @@ class Navigation:
 
 class Workflow:
     def __init__(self) -> None:
-        self.idle_connection: tuple[int, int] | None = None
         self.program_run: tuple[tuple[int, int], int] | None = None
         self.navigation: Navigation | None = None
         self.needs_calibration = True
@@ -185,12 +185,10 @@ class Workflow:
     def record_start(self, program_id: int, outcome: str, connection: tuple[int, int]) -> None:
         if outcome == "started":
             self.program_run = (connection, program_id)
-            self.idle_connection = connection if program_id == IDLE_PROGRAM else None
             if self.needs_calibration:
                 self.calibration_connection = connection[0]
         else:
             self.program_run = None
-            self.idle_connection = None
             if outcome == "unknown":
                 self.calibration_connection = None
 
@@ -201,12 +199,17 @@ class Workflow:
         return self.program_run[1]
 
     def prepare_navigation(
-        self, robot: RobotStatus, vehicle: AgvStatus, connection: tuple[int, int], *, require_idle: bool = True
+        self,
+        robot: RobotStatus,
+        vehicle: AgvStatus,
+        connection: tuple[int, int],
+        *,
+        idle_program: int | None = IDLE_PROGRAM,
     ) -> str:
         self.require_vehicle_ready(vehicle)
         self.require_robot_stopped(robot)
-        if require_idle and self.idle_connection != connection:
-            raise StartRejected("移动 AGV 前须先启动程序 1（IDLE），并等待机械臂结束")
+        if idle_program is not None and self.program_run != (connection, idle_program):
+            raise StartRejected(f"移动 AGV 前须先启动程序 {idle_program}（IDLE），并等待机械臂结束")
         return vehicle.pose["current_station"]
 
     def prepare_resume(self, robot: RobotStatus, vehicle: AgvStatus, connections: tuple[int, int]) -> None:
@@ -237,7 +240,6 @@ class Workflow:
             self.navigation = None
 
     def invalidate_completion(self) -> None:
-        self.idle_connection = None
         self.program_run = None
         self.calibration_connection = None
 

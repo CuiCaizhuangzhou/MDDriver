@@ -599,7 +599,7 @@ function render() {
     : returningHome
     ? `Home 工位 ${homeTask.station}，移动前由服务确认机械臂 IDLE。`
     : selected
-    ? (selected.station ? `需要 ${selected.station}。跨站时先导航，到站后自动启用二次定位。` : '此程序可在当前站点执行。')
+    ? (selected.station ? `需要 ${selected.station}。跨站时先导航，到站停稳后强制请求力控标定。` : '此程序可在当前站点执行。')
     : '选择任务后显示所需工位。';
   byId('program-confirm-text').textContent = stationTask
     ? `我已确认现场允许 AGV 前往 ${stationTask.station}`
