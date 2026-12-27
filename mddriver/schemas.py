@@ -244,7 +244,7 @@ TaskKind = Literal["program", "home", "go_lm1", "go_lm2", "navigate", "vision"]
 
 
 class QueueTaskSubmitRequest(Doc):
-    """登记一条队列任务。go_lm1、go_lm2 固定前往对应工位，机械臂停稳后无需执行 IDLE。"""
+    """登记一条队列任务。go_lm1 停稳后直接导航。go_lm2 跨站时先执行回原程序 18，确认结束后再导航。"""
 
     model_config = ConfigDict(
         extra="forbid",

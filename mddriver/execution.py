@@ -69,7 +69,12 @@ class WorkflowExecution:
         return result
 
     def _execute_navigation(
-        self, targets: tuple[str, ...], payload: dict, *, allow_same_station: bool = False, require_idle: bool = True
+        self,
+        targets: tuple[str, ...],
+        payload: dict,
+        *,
+        allow_same_station: bool = False,
+        idle_program: int | None = IDLE_PROGRAM,
     ) -> tuple[dict, Navigation | None]:
         vehicle = self._preflight_vehicle("导航预检")
         robot = self._workflow_robot_status()
@@ -81,7 +86,7 @@ class WorkflowExecution:
             workflow.require_vehicle_ready(vehicle)
             workflow.require_robot_stopped(robot)
             return {"outcome": "completed", "message": f"AGV 已在 {targets[0]} 并停稳"}, None
-        return self._move_managed(targets, payload, vehicle, robot, idle_program=IDLE_PROGRAM if require_idle else None)
+        return self._move_managed(targets, payload, vehicle, robot, idle_program=idle_program)
 
     def _wait_for_previous_task(self) -> None:
         workflow = self.server.workflow

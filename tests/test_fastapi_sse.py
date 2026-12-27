@@ -538,7 +538,7 @@ class FastApiServerTests(unittest.TestCase):
         self.assertEqual(sum(code == 3051 for code, _ in vehicle.commands), 1)
         self.assertEqual(self.api("GET", first_url)[1]["job_progress"]["program_id"], 15)
 
-    def test_station_tasks_wait_for_stop_then_navigate_without_robot_writes(self):
+    def test_station_tasks_wait_for_stop_and_only_lm2_runs_program_18(self):
         stations = self.api("GET", "/api/programs")[1]["station_tasks"]
         self.assertEqual(
             stations,
@@ -565,6 +565,11 @@ class FastApiServerTests(unittest.TestCase):
             self.assertNotEqual(model.target_id, target)
             self.end_plan()
             self.model.paused = False
+            if target == "LM2":
+                wait_until(lambda: self.model.running or model.target_id == "LM2")
+                self.assertNotEqual(model.target_id, "LM2")
+                self.wait_plan(18)
+                self.end_plan()
             wait_until(lambda target=target: model.target_id == target)
             self.assertEqual(self.api("GET", receipt["status_url"])[1]["task"]["state"], "running")
             with model._lock:
@@ -578,7 +583,7 @@ class FastApiServerTests(unittest.TestCase):
             self.assertEqual(code, 202, again)
             wait_until(lambda url=again["status_url"]: self.api("GET", url)[1]["task"]["state"] == "completed")
         self.assertEqual(sum(code == 3051 for code, _ in model.commands), 2)
-        self.assertEqual(self.model.write_log, [])
+        self.assertEqual([w for w in self.model.writes if w[0] == 20], [(20, (18, 0))])
         self.assertTrue(self.server.workflow.needs_calibration)
 
     def test_station_task_rechecks_robot_before_dispatch_and_cannot_override_general_navigation(self):
@@ -596,9 +601,12 @@ class FastApiServerTests(unittest.TestCase):
         with patch.object(workflow, "prepare_navigation", side_effect=moving):
             code, receipt = self.api("POST", "/api/tasks", {"kind": "go_lm2", "confirmed": True})
             self.assertEqual(code, 202)
+            self.wait_plan(18)
+            self.assertFalse(vehicle.commands)
+            self.end_plan()
             wait_until(lambda: self.api("GET", receipt["status_url"])[1]["task"]["state"] == "failed")
         self.assertEqual(vehicle.commands, [])
-        self.assertEqual(self.model.write_log, [])
+        self.assertEqual([w for w in self.model.writes if w[0] == 20], [(20, (18, 0))])
 
     def test_progress_demo_is_isolated_from_queue_and_devices(self):
         before = self.api("GET", "/api/tasks")[1]

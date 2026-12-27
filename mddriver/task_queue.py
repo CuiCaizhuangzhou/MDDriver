@@ -17,7 +17,7 @@ from .modbus import ModbusError
 from .programs import HOME_STATION, STATION_TASKS, VISION_PROGRAMS, validate_int3, validate_program
 from .robot import StartRejected
 from .vision import VisionExecution
-from .workflow import ProgramStopped, WorkflowUnknown
+from .workflow import ASSEMBLY_IDLE_PROGRAM, IDLE_PROGRAM, ProgramStopped, WorkflowUnknown
 
 if TYPE_CHECKING:
     from .web import MDDriverRuntime
@@ -232,9 +232,8 @@ class QueueExecution(VisionExecution):
                 self._wait_for_program_completion(program_id)
                 return f"程序 {program_id} 已确认完成"
             targets = params["target_ids"]
-            result, trip = self._execute_navigation(
-                targets, params, allow_same_station=True, require_idle=task.kind not in STATION_TASKS
-            )
+            idle_program = {"go_lm1": None, "go_lm2": ASSEMBLY_IDLE_PROGRAM}.get(task.kind, IDLE_PROGRAM)
+            result, trip = self._execute_navigation(targets, params, allow_same_station=True, idle_program=idle_program)
             if trip is None:
                 return result["message"]
             self._wait_for_arrival(trip, program_follows=False)

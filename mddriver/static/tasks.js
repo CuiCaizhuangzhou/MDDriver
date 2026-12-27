@@ -595,7 +595,9 @@ function render() {
   plate.disabled = pending || !requiresPlate;
   power.disabled = pending || powerOptions.length === 0;
   byId('program-station').textContent = stationTask
-    ? `AGV 前往 ${stationTask.station}。确认机械臂已停稳后直接出发，无需回原点。`
+    ? (stationTask.kind === 'go_lm2'
+      ? 'AGV 前往 LM2。跨站时先执行回原程序 18，确认机械臂停稳后再出发。'
+      : 'AGV 前往 LM1。确认机械臂已停稳后直接出发，无需回原点。')
     : returningHome
     ? `Home 工位 ${homeTask.station}，移动前由服务确认机械臂 IDLE。`
     : selected

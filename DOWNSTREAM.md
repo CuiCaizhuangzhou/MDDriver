@@ -43,7 +43,7 @@ Linux 离线包可将上述参数传给 `./start.sh`。仓库的 `start_service.
 
 ### 去 LM1 和去 LM2
 
-在 `GET /api/programs` 的 `station_tasks` 查看工位任务。向 `POST /api/tasks` 提交 `{"kind":"go_lm1","confirmed":true}` 或 `{"kind":"go_lm2","confirmed":true}`。可附带 `request_id` 与 `callback_url`。目标固定，不能传入 `target_ids`。两项任务等待机械臂停稳后直接导航，无需回原点。调度时仍检查设备状态，到站停稳后才完成。普通导航、回 Home 和其他程序换站继续沿用 IDLE 流程。程序 15、16、17 另见下文。
+在 `GET /api/programs` 的 `station_tasks` 查看工位任务。向 `POST /api/tasks` 提交 `{"kind":"go_lm1","confirmed":true}` 或 `{"kind":"go_lm2","confirmed":true}`。可附带 `request_id` 与 `callback_url`。目标固定，不能传入 `target_ids`。去 LM1 等待机械臂停稳后直接导航。去 LM2 跨站时先执行回原程序 18，确认结束并停稳后再导航。已在目标站且停稳时直接完成。调度时仍检查设备状态，到站停稳后才完成。普通导航、回 Home 和其他程序换站继续沿用 IDLE 流程。程序 15、16、17 另见下文。
 
 ### 程序 15
 
