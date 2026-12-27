@@ -152,6 +152,8 @@ class Workflow:
         vehicle: AgvStatus,
         robot_connection: int,
         int3: int | None = None,
+        *,
+        assembly_idle: bool = False,
     ) -> tuple[WriteItem, ...]:
         self.require_vehicle_ready(vehicle)
         station = vehicle.pose["current_station"]
@@ -163,7 +165,8 @@ class Workflow:
                 self.needs_calibration = False
             self.calibration_connection = None
 
-        bool12 = WriteItem("bool", io_index_to_address("bool", 12), self.needs_calibration)
+        # Plan 18 only parks the arm. Leave calibration pending for the next work program.
+        bool12 = WriteItem("bool", io_index_to_address("bool", 12), self.needs_calibration and not assembly_idle)
         items = []
         if int2 is not None:
             items.append(WriteItem("int", io_index_to_address("int", 2), int2))
@@ -185,7 +188,7 @@ class Workflow:
     def record_start(self, program_id: int, outcome: str, connection: tuple[int, int]) -> None:
         if outcome == "started":
             self.program_run = (connection, program_id)
-            if self.needs_calibration:
+            if self.needs_calibration and program_id != ASSEMBLY_IDLE_PROGRAM:
                 self.calibration_connection = connection[0]
         else:
             self.program_run = None

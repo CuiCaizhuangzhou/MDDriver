@@ -154,7 +154,9 @@ class WorkflowExecution:
                 workflow.force_calibration()
             # Internal plan 18 uses the IDLE routes and is not a public task.
             program = PROGRAMS[IDLE_PROGRAM if program_id == ASSEMBLY_IDLE_PROGRAM else program_id]
-            routes = workflow.prepare_program(program, int2, robot, vehicle, connection.id, int3)
+            routes = workflow.prepare_program(
+                program, int2, robot, vehicle, connection.id, int3, assembly_idle=program_id == ASSEMBLY_IDLE_PROGRAM
+            )
             connection.feedback.save(None)
             track = self.server.progress_enabled and program_id in PROGRESS_PROGRAMS
             baseline = controller.read_job_progress(program_id) if track else None
