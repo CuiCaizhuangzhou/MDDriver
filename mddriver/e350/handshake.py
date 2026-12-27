@@ -61,9 +61,13 @@ class Handshake:
     def state(self):
         with self.lock:
             return dict(
-                self.data, enabled=self.enabled, manual_debug=self.manual_debug,
+                self.data,
+                enabled=self.enabled,
+                manual_debug=self.manual_debug,
                 stopped=self.stop.is_set() and not self.manual_debug,
-                timeout_ms=self.timeout_ms, pickup=self.pickup, **self.targets,
+                timeout_ms=self.timeout_ms,
+                pickup=self.pickup,
+                **self.targets,
             )
 
     def update(self, **values):
@@ -145,20 +149,20 @@ class Handshake:
             raise SessionChanged("机械臂连接或控制状态已变化")
 
     def sample(self):
-        self.check_session()
         try:
-            status = self.robot.controller.read_status()
+            self.check_session()
+            status, (req, pickup_req) = self.robot.controller.read_status_with_coils(REQ, 2)
         except Exception:
+            self.update(req=None, pickup_req=None)
             # A failed read can close the session before the next poll.
             self.check_session()
             raise
-        self.update(req=status.bit_out(REQ), pickup_req=status.bit_out(PICKUP_REQ) if self.pickup else None)
-        return status
-
-    def request(self, status):
-        if self.pickup and status.bit_out(PICKUP_REQ):
-            return "conflict" if status.bit_out(REQ) else "pickup"
-        return "tighten" if status.bit_out(REQ) else None
+        if not self.pickup:
+            pickup_req = None
+        self.update(req=req, pickup_req=pickup_req)
+        if pickup_req:
+            return status, "conflict" if req else "pickup"
+        return status, "tighten" if req else None
 
     def feedback(self, action, **values):
         prefix = "pickup_" if action == "pickup" else ""
@@ -177,28 +181,6 @@ class Handshake:
             events.emit("coil_ack", bit=LINES[name], value=value)
             self.update(**{name: value})
 
-    def check_agv(self):
-        vehicle = self.runtime.agv_connection
-        if self.runtime.workflow.navigation is not None:
-            raise RuntimeError("AGV 导航尚未结束")
-        if vehicle.session_connected:
-            if not self.runtime.agv_operation.acquire(timeout=0.3):
-                raise RuntimeError("无法确认 AGV 空闲")
-            try:
-                status = vehicle.controller.read_status()
-                if (
-                    not status.speed["is_stop"]
-                    or status.emergency["active"]
-                    or status.navigation["task_status"] not in (0, 4, 5, 6)
-                ):
-                    events.emit(
-                        "agv_interlock", stopped=status.speed["is_stop"], emergency=status.emergency["active"],
-                        navigation=status.navigation["task_status"],
-                    )
-                    raise RuntimeError("AGV 状态不允许电批动作")
-            finally:
-                self.runtime.agv_operation.release()
-
     @staticmethod
     def permitted(status):
         return (
@@ -210,28 +192,23 @@ class Handshake:
             and not status.paused
         )
 
-    def cycle(self, plan, action):
+    def cycle(self, plan, action, binding=None):
         pickup = action == "pickup"
         deadline = time.monotonic() + self.timeout_ms / 1000
-        vehicle = self.runtime.agv_connection
-        vehicle_connected = vehicle.session_connected
         withdrawn = False
         interrupted = False
 
         def guard():
             nonlocal withdrawn, interrupted
             try:
-                if vehicle is not self.runtime.agv_connection or (vehicle_connected and not vehicle.session_connected):
-                    raise RuntimeError("AGV 连接状态变化")
                 if not self.runtime.operation.acquire(timeout=0.3):
                     raise RuntimeError("机械臂反馈超时")
                 try:
-                    status = self.sample()
+                    status, request = self.sample()
                 finally:
                     self.runtime.operation.release()
                 if not self.permitted(status) or status.plan_id != plan:
                     raise RuntimeError("机械臂运行状态已变化")
-                request = self.request(status)
                 if not request:
                     withdrawn = True
                     if pickup:
@@ -247,12 +224,6 @@ class Handshake:
                 events.emit("guard_interrupted", withdrawn=withdrawn, error=type(exc).__name__)
                 raise drive.Cancelled() from None
 
-        try:
-            self.check_agv()
-        except RuntimeError as exc:
-            # No tool command has been sent. Keep BUSY until the robot releases this request.
-            self.update(phase="sync", note=f"{exc}，未启动。请撤销请求，归零后重新待命")
-            return
         targets = self.pickup if pickup else {**self.targets, "cap_steps": self.cap_steps}
         state = self.service.controller.robot_action(action, targets, deadline, guard)
         if state["uncertain"]:
@@ -260,8 +231,7 @@ class Handshake:
         if interrupted and not withdrawn:
             raise RuntimeError("机械臂反馈中断或运行状态变化，已停止电批，请现场核对")
         with self.runtime.operation:
-            status = self.sample()
-            request = self.request(status)
+            status, request = self.sample()
             if request and request != action:
                 raise RuntimeError("电批请求冲突，已停机，请清除请求并核对现场")
             if not pickup and (withdrawn or not request):
@@ -271,11 +241,12 @@ class Handshake:
                 raise RuntimeError("机械臂程序状态变化，请现场核对")
             result = state.get("result")
             expired = time.monotonic() >= deadline
-            success = (
-                (withdrawn and not request and state.get("pickup_ok")) if pickup else (result and result["code"] == 0)
-            )
+            success = (withdrawn and not request and state.get("pickup_ok")) if pickup else (result and result["ok"])
             ok = bool(success and not expired)
             self.feedback(action, ok=ok, busy=False, done=True)
+            if binding is not None:
+                job, reading = binding
+                job.record(reading, result, ok)
             note = (
                 ("认帽转动已停止" if pickup else "合格")
                 if ok
@@ -283,6 +254,8 @@ class Handshake:
                 if expired
                 else state["status"] + " · " + state["note"]
             )
+            if state.get("history_error") and (ok or expired):
+                note += " · 拧紧历史保存失败"
             self.update(phase="done", note=("OK" if ok else "NG") + " · " + note + "，等待握手归零")
             self.clear_after = time.monotonic() + (PICKUP_RESULT_HOLD if pickup else 0)
             self.ack_by = time.monotonic() + ACK_TIMEOUT
@@ -299,7 +272,8 @@ class Handshake:
             self.stop.wait(3)
             return
         with self.runtime.operation:
-            if not self.request(self.sample()):
+            _, request = self.sample()
+            if not request:
                 self.write(done=False, ok=False, busy=False)
                 if self.pickup:
                     self.feedback("pickup", done=False, ok=False, busy=False)
@@ -312,8 +286,7 @@ class Handshake:
                 state = self.state()
                 phase = state["phase"]
                 with self.runtime.operation:
-                    status = self.sample()
-                    high = self.request(status)
+                    status, high = self.sample()
                     low = 0 if high else low + 1
                     if phase == "ready" and high:
                         if high == "conflict":
@@ -324,7 +297,15 @@ class Handshake:
                             continue
                         self.update(phase="running", action=high, note="已受理，正在核对参数和设备")
                         self.feedback(high, busy=True)
+                        binding = None
+                        job = self.runtime.progress
+                        if high == "tighten" and job and not job.closed:
+                            binding = job, self.runtime.observe_job(status)
                     elif phase in ("done", "ack_timeout"):
+                        # The robot publishes this attempt's result before dropping REQ.
+                        # Sample while it still waits for DONE to clear, before the next hole.
+                        if low == 1 and state["action"] == "tighten" and self.runtime.progress_enabled:
+                            self.runtime.observe_job(status)
                         if low >= 2 and time.monotonic() >= self.clear_after:
                             self.feedback(state["action"], done=False, ok=False)
                             self.update(phase="ready", action=None, note="已就绪，等待 REQ 上升沿")
@@ -337,7 +318,7 @@ class Handshake:
                 elif phase == "ready" and high:
                     with events.operation():
                         events.emit("robot_request", action=high, plan=status.plan_id, timeout_ms=self.timeout_ms)
-                        self.cycle(status.plan_id, high)
+                        self.cycle(status.plan_id, high, binding)
         except drive.Cancelled:
             pass
         except Exception as exc:

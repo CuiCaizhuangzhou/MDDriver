@@ -93,8 +93,10 @@ function show(data) {
     const result = document.createElement("span");
     result.className =
       "badge " +
-      (item.code === 0 ? "active" : item.code === 3 ? "inactive" : "failed");
+      (item.ok ? "active" : item.code === 3 || item.code === 0 && item.target_torque == null ? "inactive" : "failed");
     result.textContent = item.result;
+    result.title = (item.target_torque == null ? "目标未知" : "目标 " + item.target_torque.toFixed(3) + " N·m") +
+      " · 驱动器结果码 " + item.code;
     tr.insertCell().append(result);
     $("records").append(tr);
   }

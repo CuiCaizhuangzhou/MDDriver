@@ -1,4 +1,4 @@
-"""Persistent, counter-based acquisition of E350 tightening results."""
+"""Store commanded E350 completions and independently observed counter advances."""
 
 import csv
 import io
@@ -10,10 +10,12 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs
 
-from . import events
-from .telemetry import ExceptionResponse, result_name
+from . import drive, events
+from .telemetry import ExceptionResponse, verdict
 
 PAGE = 12
+# Existing databases require an integer. Hardware counters are unsigned 32-bit.
+NO_COUNTER = -1
 
 
 class ControlBusy(RuntimeError):
@@ -30,7 +32,7 @@ class Store:
                 id INTEGER PRIMARY KEY, stamp INTEGER NOT NULL, unit INTEGER NOT NULL,
                 device TEXT NOT NULL, counter INTEGER NOT NULL, number INTEGER NOT NULL,
                 torque INTEGER NOT NULL, angle INTEGER NOT NULL, elapsed INTEGER NOT NULL,
-                code INTEGER NOT NULL, gap INTEGER NOT NULL);
+                code INTEGER NOT NULL, gap INTEGER NOT NULL, target_torque INTEGER);
             CREATE INDEX IF NOT EXISTS by_stamp ON records(stamp,id);
             CREATE INDEX IF NOT EXISTS by_unit ON records(unit,stamp,id);
             CREATE TABLE IF NOT EXISTS deletion_audit(
@@ -42,6 +44,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS stations(unit INTEGER PRIMARY KEY);
             """)
             with db:
+                # Earlier rows did not store the command's target. Never substitute today's setting.
+                if "target_torque" not in {column[1] for column in db.execute("PRAGMA table_info(records)")}:
+                    db.execute("ALTER TABLE records ADD COLUMN target_torque INTEGER")
                 db.execute("INSERT INTO stations SELECT ? WHERE NOT EXISTS (SELECT 1 FROM stations)", (initial_unit,))
 
     def units(self):
@@ -61,7 +66,26 @@ class Store:
             row = db.execute("SELECT counter FROM progress WHERE device=? AND unit=?", (device, unit)).fetchone()
             return row[0] if row else None
 
-    def commit(self, device, unit, counter, stamp, payload=None):
+    @staticmethod
+    def _insert(db, device, unit, stamp, payload, counter, gap, target_torque):
+        db.execute(
+            """INSERT INTO records(id,stamp,unit,device,counter,number,torque,angle,elapsed,code,gap,target_torque)
+                 VALUES (max(coalesce((SELECT max(id) FROM records),0),
+                             coalesce((SELECT max(until_id) FROM deletion_audit),0))+1,
+                         ?,?,?,?,?,?,?,?,?,?,?)""",
+            (stamp, unit, device, counter, *struct.unpack(">HHIHH", payload), gap, target_torque),
+        )
+
+    def record_completion(self, device, unit, stamp, payload, target_torque):
+        """One row per completed command, even when consecutive results are identical."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._insert(db, device, unit, stamp, payload, NO_COUNTER, 0, target_torque)
+            # The controller still owns the device gate. Rebaseline this station on
+            # the next passive poll so its counter cannot replay this completion.
+            db.execute("DELETE FROM progress WHERE device=? AND unit=?", (device, unit))
+
+    def commit(self, device, unit, counter, stamp, payload=None, target_torque=None):
         # Advance the cursor and save the result together, including after a restart.
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -70,13 +94,7 @@ class Store:
             if row and 0 < delta < 1 << 31:
                 if payload is None:
                     raise ValueError("缺少任务数据")
-                db.execute(
-                    """INSERT INTO records(id,stamp,unit,device,counter,number,torque,angle,elapsed,code,gap)
-                         VALUES (max(coalesce((SELECT max(id) FROM records),0),
-                                     coalesce((SELECT max(until_id) FROM deletion_audit),0))+1,
-                                 ?,?,?,?,?,?,?,?,?,?)""",
-                    (stamp, unit, device, counter, *struct.unpack(">HHIHH", payload), delta - 1),
-                )
+                self._insert(db, device, unit, stamp, payload, counter, delta - 1, target_torque)
             db.execute("INSERT OR REPLACE INTO progress VALUES (?,?,?)", (device, unit, counter))
 
     def delete(self, *, start, end, unit, until, expected, actor):
@@ -131,7 +149,7 @@ class Store:
                 return self.csv_rows(sql, args, offset)
             summary = dict(
                 db.execute(
-                    """SELECT count(*) AS total,coalesce(sum(code=0),0) AS ok,
+                    """SELECT count(*) AS total,count(*) FILTER (WHERE code=0 AND target_torque>0 AND torque>=target_torque) AS ok,
                        avg(torque)/1000 AS average,coalesce(sum(gap),0) AS missed FROM records"""
                     + where,
                     args,
@@ -143,9 +161,11 @@ class Store:
     @staticmethod
     def format_row(row):
         record = dict(row)
+        record.update(verdict(row["code"], row["torque"], row["target_torque"]))
+        if record["counter"] == NO_COUNTER:
+            record["counter"] = None
         record["torque"] /= 1000
         record["angle"] /= 10
-        record["result"] = result_name(record["code"])
         return record
 
     def csv_rows(self, sql, args, offset):
@@ -166,10 +186,13 @@ class Store:
                     "累计次数",
                     "此前缺失次数",
                     "设备地址",
+                    "目标扭矩 (N·m)",
+                    "驱动器结果码",
                 ]
             )
             yield buf.getvalue().encode("utf-8-sig")
             for r in db.execute(sql, args):
+                result = verdict(r["code"], r["torque"], r["target_torque"])
                 buf.seek(0)
                 buf.truncate()
                 stamp = datetime.fromtimestamp(r["stamp"] / 1000, zone).isoformat(" ", timespec="milliseconds")[:-6]
@@ -181,10 +204,12 @@ class Store:
                         f"{r['torque'] / 1000:.3f}",
                         f"{r['angle'] / 10:.1f}",
                         r["elapsed"],
-                        result_name(r["code"]),
-                        r["counter"],
+                        result["result"],
+                        "" if r["counter"] == NO_COUNTER else r["counter"],
                         r["gap"],
                         r["device"] if r["device"].startswith(("tcp://", "/")) else "设备 " + r["device"],
+                        f"{result['target_torque']:.3f}" if result["target_torque"] is not None else "",
+                        r["code"],
                     ]
                 )
                 yield buf.getvalue().encode()
@@ -219,11 +244,19 @@ class Recorder:
             if prev == value:
                 return
             payload = None
+            target = None
             if prev is not None and (value - prev) % (1 << 32) < 1 << 31:
                 payload = self.monitor.read(address, pid, unit, 0x20C8, 6)
+                slot, _, _, _, code = struct.unpack(">HHIHH", payload)
+                if code == 0 and slot <= 15:
+                    try:
+                        raw = self.monitor.read(address, pid, unit, drive.TORQUE + slot * 100, 1)
+                        target = int.from_bytes(raw, "big") or None
+                    except (ExceptionResponse, OSError):
+                        pass  # Keep the external result unverified if its target is unavailable.
                 if counter() != value:
                     return  # a newer completion arrived mid-read, resample
-            self.store.commit(device, unit, value, stamp, payload)
+            self.store.commit(device, unit, value, stamp, payload, target)
             events.emit("recording_counter", unit=unit, before=prev, after=value, result=payload is not None)
 
     def run(self):

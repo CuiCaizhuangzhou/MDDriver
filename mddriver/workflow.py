@@ -1,6 +1,7 @@
 """Coordinate program starts and AGV navigation on the same equipment."""
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 
@@ -73,9 +74,15 @@ class Workflow:
         trip = self.navigation
         LOG.warning(
             "AGV %s station=%s target=%s status=%s speed=%s emergency=%s location=%s pending=%s timed_out=%s",
-            event, vehicle.pose["current_station"], vehicle.navigation["target_id"],
-            vehicle.navigation["task_status"], vehicle.speed, vehicle.emergency["active"],
-            vehicle.location_status, trip.target if trip else None, trip.timed_out if trip else None,
+            event,
+            vehicle.pose["current_station"],
+            vehicle.navigation["target_id"],
+            vehicle.navigation["task_status"],
+            vehicle.speed,
+            vehicle.emergency["active"],
+            vehicle.location_status,
+            trip.target if trip else None,
+            trip.timed_out if trip else None,
         )
 
     def require_vehicle_ready(self, vehicle: AgvStatus, *, recovering: bool = False) -> None:
@@ -93,6 +100,44 @@ class Workflow:
         if vehicle.location_status not in {1, 3}:
             self.log_vehicle("AGV 定位未确认", vehicle)
             raise AgvRejected("AGV 定位未确认")
+
+    def recheck_vehicle_stop(
+        self, stage: str, vehicle: AgvStatus, read_next: Callable[[float], AgvStatus]
+    ) -> AgvStatus:
+        """Recheck a low stop flag. The caller waits and validates its own session between samples."""
+        identity = (vehicle.info["amr_id"], vehicle.info["current_map"], vehicle.pose["current_station"])
+        navigation = (vehicle.navigation["task_status"], vehicle.navigation["target_id"])
+        stable = 0
+        for attempt in range(5):
+            self.log_vehicle(f"{stage} 停稳复核 {attempt}", vehicle)
+            if (
+                self.navigation is not None
+                or navigation[0] not in {0, 4}
+                or vehicle.emergency["active"]
+                or vehicle.location_status not in {1, 3}
+                or any(vehicle.speed[key] != 0 for key in ("vx", "vy", "w"))
+            ):
+                self.require_vehicle_ready(vehicle)
+                raise AgvRejected("AGV 停稳复核期间速度非零")
+            position = (vehicle.info["amr_id"], vehicle.info["current_map"], vehicle.pose["current_station"])
+            if position != identity or navigation != (
+                vehicle.navigation["task_status"],
+                vehicle.navigation["target_id"],
+            ):
+                raise AgvRejected("AGV 停稳复核期间位置或导航状态变化")
+            stable = stable + 1 if vehicle.speed["is_stop"] else 0
+            if stable == 2:
+                self.log_vehicle(f"{stage} 连续两次停稳，复核通过", vehicle)
+                return vehicle
+            if attempt == 4:
+                break
+            try:
+                vehicle = read_next(0.2)
+            except Exception:
+                self.log_vehicle(f"{stage} 复核读取失败，上次反馈", vehicle)
+                raise
+        self.log_vehicle(f"{stage} 停稳复核未通过", vehicle)
+        raise AgvRejected("AGV 未连续两次确认停稳，请核对设备状态")
 
     def force_calibration(self) -> None:
         """Require the next program start to repeat the force-control calibration (BitIn12)."""
@@ -155,9 +200,12 @@ class Workflow:
             raise StartRejected("无法确认原程序及 AGV 位置，请核对现场后处理")
         return self.program_run[1]
 
-    def prepare_navigation(self, robot: RobotStatus, vehicle: AgvStatus, connection: tuple[int, int]) -> str:
+    def prepare_navigation(
+        self, robot: RobotStatus, vehicle: AgvStatus, connection: tuple[int, int], *, require_idle: bool = True
+    ) -> str:
         self.require_vehicle_ready(vehicle)
-        if self.idle_connection != connection or not self._stopped_safely(robot):
+        self.require_robot_stopped(robot)
+        if require_idle and self.idle_connection != connection:
             raise StartRejected("移动 AGV 前须先启动程序 1（IDLE），并等待机械臂结束")
         return vehicle.pose["current_station"]
 

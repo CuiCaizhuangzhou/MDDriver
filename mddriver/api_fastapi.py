@@ -29,7 +29,16 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .cameras import CameraError, CameraHubProtocol
-from .schemas import AGV_STATUS_QUERY, GET_MODELS, POST_MODELS, STATUS_QUERY, request_body
+from .programs import PROGRAM_SHORTCUTS, PROGRAMS
+from .schemas import (
+    AGV_STATUS_QUERY,
+    GET_MODELS,
+    POST_MODELS,
+    STATUS_QUERY,
+    JobProgressDemo,
+    JobProgressResponse,
+    request_body,
+)
 from .task_queue import QueueConflict
 from .vision import CaptureStore, VisionCoordinator, VisionError
 from .web import (
@@ -70,8 +79,8 @@ POST_SUMMARIES = {
     "/api/agv/disconnect": "断开 AGV 会话",
     "/api/agv/navigate": "下发 AGV 站点导航（流程模式下带联锁）",
     "/api/agv/control": "AGV 暂停、恢复、取消导航或清错",
-    "/api/tasks": "提交队列任务（program、home、navigate、vision）",
-    "/api/tasks/program-15": "提交程序 15 任务（当前工位执行，不自动导航）",
+    "/api/tasks": "提交队列任务（program、home、go_lm1、go_lm2、navigate、vision）",
+    **{path: f"提交程序 {pid} 任务（{PROGRAMS[pid].name}，不自动导航）" for path, pid in PROGRAM_SHORTCUTS.items()},
     "/api/tasks/reorder": "调整等待任务顺序",
     "/api/tasks/cancel": "取消等待中的任务",
     "/api/tasks/pause": "暂停任务调度",
@@ -265,6 +274,8 @@ class GuardMiddleware:
         message = DENIED_POST if method == "POST" else DENIED_GET
         if not runtime.client_allowed(client_ip):
             return message
+        if runtime.io_read_only and method not in ("GET", "HEAD", "OPTIONS"):
+            return "只读采集模式，所有控制和写入已禁用"
         if path.startswith("/api/v1/"):
             return None
         server = scope.get("server") or ("", 0)
@@ -333,6 +344,28 @@ def create_fastapi_app(runtime: MDDriverRuntime) -> FastAPI:
 
     app = FastAPI(title="MDDriver", version="2.0", lifespan=lifespan)
     app.add_middleware(GuardMiddleware, runtime=runtime)
+    if runtime.managed:
+        from .progress_demo import demo_frames
+
+        @app.get(
+            "/api/job-progress",
+            response_model=JobProgressResponse,
+            response_model_exclude_unset=True,
+            tags=["tasks"],
+            summary="查询作业进度，不触发设备读取",
+        )
+        def job_progress(monitor: bool = False) -> dict:
+            return runtime.progress_payload(monitor=monitor)
+
+        @app.get(
+            "/api/job-progress/demo/{program_id}",
+            response_model=JobProgressDemo,
+            tags=["tasks"],
+            summary="模拟作业进度，不操作设备",
+        )
+        def job_progress_demo(program_id: Literal["15", "16", "17"]) -> dict:
+            return {"simulated": True, "frames": demo_frames(int(program_id))}
+
     if runtime.e350:
         from .e350.routes import mount_e350
 
@@ -751,11 +784,11 @@ def create_fastapi_app(runtime: MDDriverRuntime) -> FastAPI:
             if path == "/tasks":
                 from .e350.routes import render_panel
 
-                return render_panel(STATIC / filename)
+                return render_panel(STATIC / filename, io_read_only=runtime.io_read_only)
             return Response((STATIC / filename).read_bytes(), media_type=media_type)
         return call(path, "not_found")
 
-    for page_path in ("/", "/tasks", "/styles.css", "/app.js", "/tasks.css", "/tasks.js", "/e350.js"):
+    for page_path in dict.fromkeys((*ASSETS, *TASK_ASSETS)):
 
         def _page(path: str = page_path) -> Response:
             return page(path)

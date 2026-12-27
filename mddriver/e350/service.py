@@ -141,7 +141,10 @@ class E350Service:
             return
         try:
             if (
-                self.closing or worker.enabled or worker.manual_debug or worker.stop.is_set()
+                self.closing
+                or worker.enabled
+                or worker.manual_debug
+                or worker.stop.is_set()
                 or worker.state()["phase"] not in ("off", "waiting")
             ):
                 return
@@ -308,10 +311,9 @@ class E350Service:
                 with closing(
                     drive.Link(endpoint, body.unit, timing["response_ms"] / 1000, timing["connect_ms"] / 1000)
                 ) as link:
-                    link.read(drive.COUNT, 2)
                     link.read(0x20C8, 6)
             except (OSError, ValueError, ExceptionResponse) as exc:
-                raise ValueError("无法读取该站的计数和拧紧结果，请核对地址、端口和站号") from exc
+                raise ValueError("无法读取该站的拧紧结果，请核对地址、端口和站号") from exc
             store = self.store or Store(self.database, body.unit)
             self.original = configure.save(self.path, self.original, changes)
             if changes.get("robot_reconfirm"):

@@ -1,0 +1,371 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'"><title>MDDriver · 作业进度模拟</title><style>body{margin:0;background:light-dark(#f2f5f9,#101824)}#md-workbench{max-width:1120px;margin:auto}</style></head><body><div id="md-workbench" lang="zh-CN" aria-label="MDDriver 作业进度模拟">
+  <header>
+    <div class="brand"><svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="var(--blue)"/><path d="M7 23V9l9 10 9-10v14" fill="none" stroke="var(--on)" stroke-width="3" stroke-linejoin="round"/><circle cx="16" cy="24" r="1.6" fill="var(--on)"/></svg>MDDriver <span>作业进度</span></div>
+    <span class="demo">离线模拟</span>
+  </header>
+  <div class="desk">
+    <div class="toolbar">
+      <div class="switch" role="group" aria-label="模拟任务">
+        <button data-mode="17" aria-pressed="true">背板锁付 <small>17</small></button>
+        <button data-mode="16" aria-pressed="false">导轨装配 <small>16</small></button>
+      </div>
+      <div class="player">
+        <button id="md-ng">查看异常</button>
+        <button id="md-prev" aria-label="上一个反馈"><svg viewBox="0 0 20 20"><path d="m12.5 4-6 6 6 6"/></svg></button>
+        <button id="md-play">播放</button>
+        <button id="md-next">下一步<svg viewBox="0 0 20 20"><path d="m7.5 4 6 6-6 6"/></svg></button>
+      </div>
+    </div>
+    <div class="overview">
+      <div class="topline">
+        <div aria-live="polite"><div class="tagline"><span id="md-state"></span><span id="md-step"></span></div><h2 id="md-title"></h2></div>
+        <div id="md-stat"></div>
+      </div>
+      <div id="md-segments" role="progressbar" aria-valuemin="0"></div>
+      <div class="subline"><span id="md-summary"></span><span id="md-time"></span></div>
+    </div>
+    <div class="pair">
+      <section class="drawing">
+        <div class="line"><h3 id="md-drawtitle"></h3><span class="sub">俯视示意图</span></div>
+        <div id="md-map"></div>
+        <div class="legend"><span class="good">✓ 合格</span><span class="work">◎ 执行中</span><span class="bad">! 异常</span><span>○ 待执行</span></div>
+        <div id="md-detail"></div>
+      </section>
+      <section class="side"><div class="line"><h3 id="md-right"></h3><span class="sub" id="md-aside"></span></div><div id="md-panel"></div></section>
+    </div>
+    <section class="signals">
+      <div class="line"><h3>机器人反馈</h3><span class="sub">拟新增 · IntOut1–7</span></div>
+      <div id="md-values"></div>
+      <div class="foot"><span id="md-hint"></span></div>
+    </section>
+    <div class="timeline">
+      <button id="md-start">从头看</button>
+      <input id="md-range" type="range" aria-label="回放位置" min="0" value="0">
+      <button id="md-end">看结束</button>
+    </div>
+  </div>
+</div>
+<style>
+#md-workbench {
+  --paper:light-dark(#fff,#17212e);--desk:light-dark(#f2f5f9,#101824);--line:light-dark(#dbe2ec,#324258);--ink:light-dark(#142942,#e5eefc);--muted:light-dark(#576d84,#a7b8cb);--subtle:light-dark(#71869c,#93a9be);
+  --blue:light-dark(#175edb,#6da6ff);--on:light-dark(#fff,#0b1b30);--ok:light-dark(#087c63,#4cdbb6);--ng:light-dark(#bf3734,#ff8881);--tone:var(--blue);
+  --grid:light-dark(#d9e4ee,#263a51);--field:light-dark(#f6f9fc,#122030);--metal:light-dark(#d4dfea,#3c5069);--shine:light-dark(#f8fbff,#617996);--edge:light-dark(#8ea5bb,#8ca6c2);--depth:light-dark(#a1b5ca,#273f58);
+  --soft:color-mix(in srgb,var(--blue) 8%,var(--paper));--space:19px;--mono:ui-monospace,'SFMono-Regular',Consolas,monospace;
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',Arial,sans-serif;
+  font-variant-numeric:tabular-nums;color:var(--ink);background:var(--desk);container-type:inline-size;width:100%;text-align:left;box-sizing:border-box;
+}
+#md-workbench *{box-sizing:border-box}
+#md-workbench :is(h2,h3,header,section,button,small){margin:0;letter-spacing:normal}
+#md-workbench :is(div,section,span){min-width:0}
+#md-workbench h2{font-size:clamp(19px,2.8cqw,27px);line-height:1.35;margin-top:7px;font-weight:650;color:var(--ink)}
+#md-workbench h3{font-size:15px;line-height:1.4;font-weight:650;color:var(--ink)}
+#md-workbench :is(header,.toolbar,.line,.brand,.player,.switch,.topline,.tagline,.subline,.legend,.timeline,.res,.phase,.note,.summary){display:flex;align-items:center;gap:9px}
+#md-workbench :is(header,.toolbar,.line,.topline,.subline,.res,.phase,.summary){justify-content:space-between}
+#md-workbench header{padding:14px calc(var(--space) + 3px);background:var(--paper);border-bottom:1px solid var(--line);justify-content:flex-start;gap:16px}
+#md-workbench .brand{font:700 19px/1.2 -apple-system,BlinkMacSystemFont,sans-serif;letter-spacing:-.5px}
+#md-workbench .brand span{font-size:14px;font-weight:550;color:var(--muted);padding-left:15px;margin-left:7px;border-left:1px solid var(--line)}
+#md-workbench .demo{border-radius:6px;color:var(--muted);background:var(--desk);font-size:12px;padding:3px 8px}
+#md-workbench .desk{padding:16px var(--space) 6px;display:grid;grid-template-columns:minmax(0,1fr);gap:13px}
+#md-workbench .toolbar{flex-wrap:wrap}
+#md-workbench button{border:1px solid var(--line);background:var(--paper);color:var(--ink);display:inline-flex;justify-content:center;align-items:center;gap:6px;min-height:36px;padding:0 12px;border-radius:8px;line-height:1.2;font-family:inherit;font-size:13px;font-weight:550;white-space:nowrap;appearance:none;cursor:pointer}
+#md-workbench button svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#md-workbench button:hover:not(:disabled){border-color:var(--blue);color:var(--blue)}
+#md-workbench button:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+#md-workbench button:disabled{opacity:.45;cursor:default}
+#md-workbench .switch{padding:3px;border-radius:10px;border:1px solid var(--line);background:var(--paper);gap:2px}
+#md-workbench .switch button{background:transparent;border:0;min-height:32px;color:var(--muted);border-radius:7px;font-size:14px}
+#md-workbench .switch button[aria-pressed=true]{background:var(--blue);color:var(--on);font-weight:650}
+#md-workbench small{font:500 11px var(--mono);background:color-mix(in srgb,currentColor 12%,transparent);border-radius:4px;padding:2px 4px}
+#md-workbench .player{gap:6px}
+#md-workbench #md-play{background:var(--ink);border-color:var(--ink);min-width:81px;color:var(--paper)}
+#md-workbench #md-play:hover{background:var(--blue);color:var(--on);border-color:var(--blue)}
+#md-workbench #md-ng{color:var(--ng);background:transparent;border-color:transparent;margin-right:4px}
+#md-workbench #md-ng:hover{border-color:var(--ng)}
+#md-workbench :is(.overview,section){background:var(--paper);border:1px solid var(--line);border-radius:13px;padding:16px var(--space)}
+#md-workbench .topline{align-items:flex-end}
+#md-workbench .tagline,#md-workbench .subline,#md-workbench .sub{font-size:12px;color:var(--muted);flex-wrap:wrap}
+#md-workbench #md-state{font-size:12px;color:var(--tone);padding:2px 9px;border-radius:5px;background:color-mix(in srgb,var(--tone) 9%,var(--paper));font-weight:650}
+#md-workbench #md-stat{text-align:right;color:var(--muted);font-size:12px;white-space:nowrap}
+#md-workbench #md-stat b{font:650 29px/1.15 -apple-system,BlinkMacSystemFont,sans-serif;color:var(--ink);letter-spacing:-.6px}
+#md-workbench #md-stat em{font-size:17px;font-weight:500;font-style:normal;color:var(--muted);margin-left:4px}
+#md-workbench #md-segments{display:flex;gap:5px;margin:15px 0 8px}
+#md-workbench #md-segments i{height:7px;flex:1;background:var(--line);border-radius:3px}
+#md-workbench #md-segments i.good{background:var(--ok)}
+#md-workbench #md-segments i.work{background:repeating-linear-gradient(-50deg,var(--blue) 0 5px,color-mix(in srgb,var(--blue) 52%,var(--paper)) 5px 10px)}
+#md-workbench #md-segments i.bad{background:var(--ng)}
+#md-workbench .good{color:var(--ok)}
+#md-workbench .bad{color:var(--ng)}
+#md-workbench .work{color:var(--blue)}
+#md-workbench .pair{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(284px,1fr);gap:13px}
+#md-workbench .drawing,#md-workbench .side{display:flex;flex-direction:column}
+#md-workbench #md-map{margin:13px 0 10px;display:grid;place-items:center;border-radius:9px;background-color:var(--field);background-image:linear-gradient(to bottom,var(--grid) .7px,transparent .7px),linear-gradient(to right,var(--grid) .7px,transparent .7px);background-size:20px 20px;background-position:center;flex:1;padding:10px 0;min-height:191px}
+#md-workbench .part{width:100%;position:relative;aspect-ratio:520/250;max-width:550px}
+#md-workbench .part>svg{display:block;width:100%;height:100%}
+#md-workbench button.hole{position:absolute;width:44px;height:44px;min-height:0;transform:translate(-50%,-50%);background:transparent;border:0;border-radius:50%;padding:0}
+#md-workbench .hole span{background:var(--paper);border:2px solid var(--subtle);height:31px;width:31px;border-radius:50%;display:grid;place-items:center;font:650 13px var(--mono);color:var(--muted);box-shadow:0 2px 4px #12253b22;position:relative}
+#md-workbench .hole:is(.good,.work,.bad) span{background:var(--h);border-color:var(--h);color:var(--on)}
+#md-workbench .hole.good{--h:var(--ok)}
+#md-workbench .hole.work{--h:var(--blue)}
+#md-workbench .hole.bad{--h:var(--ng)}
+#md-workbench .hole:is(.work,.bad) span{outline:2px solid var(--h);outline-offset:4px}
+#md-workbench .hole:is(.good,.bad):after{position:absolute;right:2px;bottom:2px;display:grid;place-items:center;background:var(--paper);color:var(--h);font:800 10px sans-serif;width:14px;height:14px;border:1px solid var(--h);border-radius:50%;content:"✓"}
+#md-workbench .hole.bad:after{content:"!"}
+#md-workbench .hole:hover span,#md-workbench .hole[aria-pressed=true] span{box-shadow:0 0 0 4px var(--paper),0 0 0 6px var(--ink)}
+#md-workbench .hole[aria-pressed=true]:not(:hover) span{outline:0}
+#md-workbench .legend{justify-content:center;gap:17px;color:var(--muted);font-size:12px;flex-wrap:wrap}
+#md-workbench #md-detail{border-top:1px solid var(--line);padding-top:10px;margin-top:11px;font-size:12px;line-height:1.6;min-height:33px;display:flex;gap:7px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+#md-workbench #md-detail button{padding:0 6px;font-size:12px;min-height:26px}
+#md-workbench #md-panel{margin-top:13px;flex:1;display:flex;flex-direction:column}
+#md-workbench .phase{flex:1;min-height:46px;position:relative;justify-content:flex-start;gap:12px;padding:6px 10px;color:var(--muted);font-size:13px}
+#md-workbench .phase.current{background:color-mix(in srgb,var(--tone) 8%,var(--paper));color:var(--tone);font-weight:650;border-radius:9px}
+#md-workbench .phase .ord{border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;width:25px;height:25px;background:var(--paper);font:550 12px var(--mono);z-index:1}
+#md-workbench .phase.done .ord{color:var(--ok);background:color-mix(in srgb,var(--ok) 10%,var(--paper));border-color:transparent}
+#md-workbench .phase.current .ord{background:var(--tone);color:var(--on);border-color:var(--tone)}
+#md-workbench .phase:not(:last-child):after{content:"";position:absolute;left:22px;top:50%;height:100%;width:1px;background:var(--line)}
+#md-workbench .phase .pstat{margin-left:auto;font-size:12px}
+#md-workbench .read{padding:13px 15px;border-radius:9px;background:var(--field);margin-bottom:10px}
+#md-workbench .read strong{font-size:29px;line-height:1.35;letter-spacing:-.6px}
+#md-workbench .summary{flex-wrap:wrap;gap:5px}
+#md-workbench .res{font-size:13px;min-height:39px;border-bottom:1px solid var(--line);flex:1;gap:6px}
+#md-workbench .res:last-child{border:0}
+#md-workbench .res>span:nth-child(2){margin-left:auto;font-weight:550;min-width:50px}
+#md-workbench .res>span:last-child{min-width:60px;text-align:right;font-weight:550}
+#md-workbench #md-values{display:grid;grid-template-columns:repeat(7,1fr);gap:7px;margin-top:13px}
+#md-workbench .cell{background:var(--field);border-radius:7px;padding:9px 10px;font-size:12px;color:var(--muted)}
+#md-workbench .cell code{font:11px var(--mono);padding:0;color:inherit;background:none;display:block}
+#md-workbench .cell b{font:650 19px/1.4 var(--mono);color:var(--ink);display:block}
+#md-workbench .cell.focus{background:var(--soft);color:var(--blue)}
+#md-workbench .cell.focus b{color:var(--blue)}
+#md-workbench .cell.alert,#md-workbench .cell.alert b{background:color-mix(in srgb,var(--ng) 8%,var(--paper));color:var(--ng)}
+#md-workbench .foot{font-size:13px;color:var(--muted);margin-top:11px}
+#md-workbench .timeline{justify-content:center;gap:15px}
+#md-workbench .timeline button{background:none;color:var(--muted);border:0;padding:0 3px;font-size:12px}
+#md-workbench input[type=range]{flex:1;min-width:0;height:22px;accent-color:var(--blue);margin:0}
+@media (pointer:coarse){#md-workbench button,#md-workbench .switch button,#md-workbench #md-detail button{min-height:44px}}
+@container (max-width:755px){
+ #md-workbench .desk{--space:13px;gap:10px}
+ #md-workbench .pair{gap:10px;grid-template-columns:minmax(0,1.25fr) minmax(255px,1fr)}
+ #md-workbench .cell{padding:8px 6px}
+ #md-workbench .res>span:nth-child(2){min-width:0}
+ #md-workbench .res>span:last-child{min-width:52px}
+ #md-workbench .phase{padding-right:5px;gap:7px}
+ #md-workbench .legend{gap:10px}
+}
+@container (max-width:620px){
+ #md-workbench .desk{--space:12px}
+ #md-workbench .pair{grid-template-columns:1fr}
+ #md-workbench .toolbar{justify-content:center}
+ #md-workbench .switch,#md-workbench .player{width:100%}
+ #md-workbench .player{justify-content:space-between;gap:4px}
+ #md-workbench .player button{padding:0 8px}
+ #md-workbench .switch button{flex:1}
+ #md-workbench #md-values{grid-template-columns:repeat(4,1fr)}
+ #md-workbench #md-map{min-height:154px}
+ #md-workbench .phase{min-height:40px}
+ #md-workbench .part{max-width:440px}
+ #md-workbench .hole:is(.good,.bad):after{right:4px;bottom:4px}
+ #md-workbench .hole span{width:26px;height:26px;font-size:12px}
+ #md-workbench header{padding:12px;gap:10px}
+ #md-workbench .brand span{font-size:13px}
+ #md-workbench .line{flex-wrap:wrap}
+ #md-workbench #md-stat b{font-size:23px}
+ #md-workbench .topline{align-items:center}
+ #md-workbench .subline{gap:3px}
+ #md-workbench .cell{padding:7px}
+}
+@container (max-width:374px){
+ #md-workbench .desk{--space:8px}
+ #md-workbench .legend{gap:6px;font-size:11px}
+ #md-workbench .player button{padding:0 6px;font-size:12px}
+ #md-workbench #md-play{min-width:72px}
+ #md-workbench .switch button{padding:0 7px}
+ #md-workbench .brand span{margin-left:0;padding-left:9px}
+ #md-workbench .tagline{gap:5px}
+ #md-workbench #md-ng{margin:0}
+}
+</style>
+<script>
+(()=>{
+  const root=document.getElementById('md-workbench');
+  const el=k=>root.querySelector('#md-'+k);
+  const txt=(k,t)=>{el(k).textContent=t};
+  const html=(k,t)=>{el(k).innerHTML=t};
+  const pad=n=>String(n).padStart(2,'0');
+  const clock=n=>pad(Math.floor(n/60))+':'+pad(n%60);
+  const names={10:'任务初始化',20:'力控标定',30:'抓取导轨',40:'导轨定位',50:'取钉认帽',60:'移至孔位',70:'拧紧',80:'装配检查',90:'机械臂撤离'};
+  const steps=['力控标定','抓取导轨','导轨定位','逐孔锁付','装配检查','机械臂撤离'];
+  const labels=['动作码','当前孔','总孔数','状态码','异常码','轮次','版本'];
+  const meanings={good:'合格',work:'执行中',bad:'异常',idle:'待执行'};
+  function make(mode){
+    const rail=mode===16, total=rail?4:8, ng=rail?3:6, run=rail?43:42;
+    const frames=[],log=[];
+    let elapsed=0, seq=rail?210:100;
+    function emit(step,pt,state,sec,attempt=1){
+      elapsed+=sec;seq+=2;
+      if(step===70 && (state===2||state===3)){
+        const measured=state===3?'0.980':(['1.205','1.212','1.208','1.218','1.204','1.211','1.203','1.209'][pt-1]);
+        log.push({pt,attempt,ok:state===2,measured,angle:state===3?132:164+pt*3,time:clock(elapsed)});
+      }
+      const status=Array.from({length:total},(_,i)=>{
+        if(pt===i+1 && state===1) return 'work';
+        const result=log.filter(x=>x.pt===i+1).at(-1);
+        return !result?'idle':result.ok?'good':'bad';
+      });
+      const phase={10:-1,20:0,30:1,40:2,50:3,60:3,70:3,80:4,90:5}[step];
+      const passed=status.filter(x=>x==='good').length;
+      const completed=state===4?6:Math.max(0,phase)+Number(state===2&&step!==10&&(phase!==3||passed===total));
+      frames.push({step,pt,state,elapsed,attempt,log:[...log],status,passed,phase,completed,
+        io:[step,pt,total,state,state===3?202:0,run,seq]});
+    }
+    function action(step,seconds,pt=0){
+      emit(step,pt,1,step===10?0:1);
+      emit(step,pt,2,seconds);
+    }
+    action(10,1);
+    if(rail){action(20,8);action(30,6);action(40,7)}
+    for(let pt=1;pt<=total;pt++){
+      action(50,3,pt);action(60,4,pt);
+      if(pt===ng){
+        emit(70,pt,1,1);emit(70,pt,3,3);emit(70,pt,1,6,2);emit(70,pt,2,3,2);
+      }else action(70,3,pt);
+    }
+    if(rail)action(80,4);
+    action(90,5); emit(90,0,4,1);
+    return {frames,total,ng,rail,fail:frames.findIndex(x=>x.state===3)};
+  }
+  const tasks={16:make(16),17:make(17)};
+  const positions={17:[[76,44],[260,44],[444,44],[76,125],[444,125],[76,206],[260,206],[444,206]],16:[[74,125],[197,125],[323,125],[446,125]]};
+  const times={17:tasks[17].fail-1,16:tasks[16].fail-3};
+  let mode=17,selected=0,timer=null;
+  function shape(){
+    const plate='M48 16H472L492 36V214L472 234H48L28 214V36Z';
+    const body=mode===17?
+       '<path d="'+plate+'" transform="translate(0 5)" fill="var(--depth)"/><path d="'+plate+'" fill="url(#md-metal)"/>'+
+       '<path d="M53 24H467L483 40V210L467 226H53L37 210V40Z" fill="none" stroke="var(--shine)" stroke-width="2"/>'+
+       '<path d="M112 68H408V182H112Z" rx="8" fill="var(--metal)"/>'+
+       '<rect x="118" y="74" width="284" height="102" rx="4" fill="url(#md-metal)"/>'+
+       [134,345].map(x=> Array.from({length:6},(_,i)=>'<rect x="'+x+'" y="'+(89+i*13)+'" width="41" height="6" rx="3" fill="var(--depth)"/>').join('')).join('')+
+       '<rect x="201" y="94" width="118" height="62" rx="7" fill="var(--depth)"/><rect x="206" y="99" width="108" height="52" rx="4" fill="var(--field)"/>'+
+       [147,353].flatMap(x=>[44,206].map(y=>'<rect x="'+(x-19)+'" y="'+(y-5)+'" width="38" height="10" rx="5" fill="var(--field)"/>')).join(''):
+       '<rect x="17" y="45" width="486" height="164" rx="12" fill="var(--depth)"/><rect x="17" y="40" width="486" height="164" rx="12" fill="url(#md-metal)"/>'+
+       [59,185].flatMap(y=>[35,135,385,485].map(x=>'<circle cx="'+x+'" cy="'+y+'" r="7" fill="var(--depth)"/><path d="M'+(x-3)+' '+y+'h6" stroke="var(--shine)" stroke-width="2"/>')).join('')+
+       '<rect x="23" y="83" width="474" height="89" rx="3" fill="var(--depth)"/><rect x="23" y="79" width="474" height="89" rx="3" fill="url(#md-metal)"/>'+
+       [86,94,154,162].map(y=>'<path d="M23 '+y+'h474" stroke-width="3" stroke="var(--depth)"/>').join('')+
+       [126,374].map(x=>'<g transform="translate('+x+' 61)"><rect width="36" height="128" rx="3" fill="var(--edge)"/><rect x="5" width="26" height="124" rx="3" fill="url(#md-metal)"/><path d="M5 14H31M5 109H31" stroke="var(--edge)" stroke-width="5"/></g>').join('');
+    const seats=positions[mode].map(([x,y])=>'<circle cx="'+x+'" cy="'+y+'" r="21" fill="var(--depth)" stroke="var(--shine)" stroke-width="2"/>').join('');
+    return '<div class="part"><svg aria-hidden="true" viewBox="0 0 520 250" fill="none" stroke="var(--edge)" stroke-width="1.4"><defs><linearGradient id="md-metal" x1="0" x2="0.65" y2="1"><stop stop-color="var(--shine)"/><stop offset=".46" stop-color="var(--metal)"/><stop offset=".54" stop-color="var(--metal)"/><stop offset="1" stop-color="var(--shine)"/></linearGradient></defs>'+body+seats+'</svg>'+
+      positions[mode].map(([x,y],i)=>'<button class="hole" data-pt="'+(i+1)+'" style="left:'+x/5.2+'%;top:'+y/2.5+'%"><span>'+pad(i+1)+'</span></button>').join('')+'</div>';
+  }
+  function explanation(f){
+    if(f.state===4)return '整轮终态已保留。模拟已确认程序停止，全部必需结果齐全。';
+    if(f.state===3)return '机器人锁存拧紧 NG，保留孔号与异常码 202。电批本次实测 0.980 N·m，低于目标 1.200 N·m。';
+    if(f.step===70)return f.state===1?(f.attempt>1?'已模拟核实并完成握手归零。同轮同孔重新请求拧紧，历史尝试保留。':'先发布动作码 70 和孔号，再置 BitOut32。等待电批返回本次结果。'):'BitIn33=1 且 BitIn32=0 时读取 BitIn34。锁存合格后撤销请求，反馈归零再切孔。';
+    if(f.step===50)return f.state===1?'先发布目标孔号。取钉位用 BitOut33 请求认帽，按工艺撤销请求并等待停转。':'认帽已停转，本例另已核实取钉。此步不增加拧紧合格数。';
+    if(f.step===90)return f.state===1?'全部孔已合格，机械臂还在撤离。此时尚未收到整轮完成信号。':'撤离动作成功，等待整轮终态。';
+    if(f.state===2)return '本步已确认成功。切换动作前保留当前步骤及结果。';
+    return {10:'程序启动后更新轮次、计划孔数和动作码，清除上轮异常。',20:'实际进入标定动作前上报 20。未执行标定时跳过此步。',30:'开始抓取前上报 30，抓取确认后再发布本步结果。',40:'对位前上报 40。导轨到位确认后，才进入逐孔锁付。',60:'移动前先上报 60。沿用取钉时的孔号，到位后再请求拧紧。'}[f.step];
+  }
+  function render(){
+    const task=tasks[mode],{frames,total,rail,fail}=task;
+    const i=times[mode], f=frames[i],{pt,step,state,passed,status,log,attempt,phase,completed}=f;
+    const ng=state===3,done=state===4,ok=state===2;
+    const progress=rail?completed:passed, amount=rail?6:total;
+
+    root.style.setProperty('--tone',ng?'var(--ng)':done||ok?'var(--ok)':'var(--blue)');
+    root.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',Number(b.dataset.mode)===mode));
+    txt('state',ng?'待处理':done?'已完成':ok?'本步成功':'执行中');
+    txt('step','程序 '+mode+'  /  '+(rail&&phase>=0?'工序 '+(phase+1)+' / 6':'动作 '+step));
+    const title=done?(rail?'导轨装配完成':'背板锁付完成'):ng?'第 '+pad(pt)+' 孔 · 扭矩不足':
+       (pt?'第 '+pad(pt)+' 孔 · ':'')+(step===70?(attempt===2?(ok?'重试合格':'重新拧紧'):(ok?'拧紧合格':'正在拧紧')):names[step]+(ok?'完成':''));
+    txt('title',title);
+    html('stat','<div>'+(rail?'已完成工序':'合格孔位')+'</div><b>'+progress+'<em>/ '+amount+'</em></b>');
+    const phases=steps.map((_,j)=>j<completed?'good':phase===j?(ng?'bad':'work'):'idle');
+    html('segments',(rail?phases:status).map(s=>'<i class="'+s+'"></i>').join(''));
+    el('segments').setAttribute('aria-label',rail?'已完成工序':'合格孔位');
+    el('segments').setAttribute('aria-valuemax',amount);
+    el('segments').setAttribute('aria-valuenow',progress);
+    const wait=status.filter(s=>s==='idle').length;
+    txt('summary',rail?'锁付合格 '+passed+' / '+total+' 孔'+(ng?' · 1 孔异常':''):'合格进度 '+(100*passed/total)+'%　异常 '+Number(ng)+'　待执行 '+wait);
+    txt('time','用时 '+clock(f.elapsed));
+    txt('drawtitle',rail?'导轨孔位':'背板孔位');
+    if(el('map').dataset.drawing!==String(mode)){html('map',shape());el('map').dataset.drawing=mode;}
+    root.querySelectorAll('[data-pt]').forEach((b,j)=>{
+      b.className='hole '+status[j];b.setAttribute('aria-label','第 '+(j+1)+' 孔，'+meanings[status[j]]+'，查看记录');
+      b.setAttribute('aria-pressed',selected===j+1);
+    });
+    const focus=selected||pt,rows=log.filter(r=>r.pt===focus);
+    const rec=rows.map((r,j)=>'<span class="'+(r.ok?'good':'bad')+'">第 '+(j+1)+' 次 '+r.measured+' N·m / '+r.angle+'° '+(r.ok?'合格':'NG')+'</span>').join('　');
+    html('detail',focus?'<div><b>'+pad(focus)+' 孔</b>　'+(rec|| (focus===pt?names[step]+(ok?'完成':'中')+' · 尚无拧紧结果':'尚无拧紧记录'))+(rec&&focus===pt&&state===1?'　重试中':'')+'</div>':
+      '<span>选择孔位可查看本轮扭矩、角度和重试记录</span>');
+    if(selected)el('detail').insertAdjacentHTML('beforeend','<button id="md-follow">随当前孔</button>');
+    txt('right',rail?'装配工序':'电批结果');
+    txt('aside',rail?'共 6 道工序':'E350 · 最近 4 次');
+    if(rail){
+      html('panel',steps.map((name,j)=>{
+        const isDone=phases[j]==='good',active=phase===j&&!isDone;
+        const tag=isDone?'已完成':active?(ng?'待处理':j===3?passed+' / '+total+' 合格':'进行中'):'待执行';
+        return '<div class="phase '+(active?'current':isDone?'done':'')+'"><span class="ord">'+(isDone?'✓':pad(j+1))+'</span>'+name+'<span class="pstat">'+tag+'</span></div>';
+      }).join(''));
+    }else{
+      const last=log.at(-1);
+      html('panel','<div class="read"><div class="summary sub"><span>'+(last?'最近一次 · '+pad(last.pt)+' 孔':'尚无拧紧结果')+'</span><span>扭矩 / N·m</span></div><div class="summary"><strong class="'+(!last?'':last.ok?'good':'bad')+'">'+(last?last.measured:'—')+'</strong><span>目标 1.200</span></div></div>'+
+        (last?log.slice(-4).reverse().map(r=>'<div class="res"><span>'+pad(r.pt)+' 孔'+(r.attempt===2?' · 重试':'')+'</span><span>'+r.measured+'</span><span class="sub">'+r.angle+'°</span><span class="'+(r.ok?'good':'bad')+'">'+(r.ok?'合格':'扭矩不足')+'</span></div>').join(''):'<div class="sub">拧紧完成、结果确认后显示实测值。</div>'));
+    }
+    html('values',f.io.map((v,j)=>'<div class="cell '+(ng&&(j===3||j===4)?'alert':j===0||j===1&&pt?'focus':'')+'"><code>IntOut'+(j+1)+'</code><b>'+v+'</b>'+labels[j]+'</div>').join(''));
+    txt('hint',explanation(f));
+    el('ng').disabled=ng;
+    el('prev').disabled=i===0;
+    el('next').disabled=done;
+    el('range').max=frames.length-1;el('range').value=i;
+    el('range').setAttribute('aria-valuetext',title);
+    const symbol=timer?'<path d="M7 5v10M13 5v10" stroke-width="3"/>':'<path d="M6 4 16 10 6 16Z" fill="currentColor"/>';
+    html('play','<svg viewBox="0 0 20 20">'+symbol+'</svg>'+(timer?'暂停':ng?'模拟重试':done?'重播':'播放'));
+    txt('next',ng?'单步重试':'下一步');
+  }
+  function save(){
+    const api=window.openai;
+    if(api?.setWidgetState)api.setWidgetState({modelContent:{program:mode,point:selected||tasks[mode].frames[times[mode]].pt},privateContent:{mode,times:{...times},selected}}).catch(()=>{});
+  }
+  function stop(){clearTimeout(timer);timer=null}
+  function go(n,play=false){
+    stop();selected=0;
+    const task=tasks[mode],i=Math.max(0,Math.min(n,task.frames.length-1));
+    times[mode]=i;
+    if(play&&i<task.frames.length-1&&i!==task.fail){
+      timer=setTimeout(()=>{go(i+1,true);if(!timer)save()},task.frames[i].state===2?750:1450);
+    }
+    render();
+  }
+  function restore(stored){
+    const s=stored?.privateContent;
+    if(!s||![16,17].includes(s.mode))return;
+    stop();mode=s.mode;
+    for(const id of [16,17]){
+      const k=s.times?.[id];if(Number.isInteger(k)&&tasks[id].frames[k])times[id]=k;
+    }
+    selected=Number.isInteger(s.selected)&&s.selected>0&&s.selected<=tasks[mode].total?s.selected:0;
+    render();
+  }
+  root.addEventListener('click',e=>{
+    const b=e.target.closest('button');if(!b||b.disabled)return;
+    const t=tasks[mode],i=times[mode];
+    if(b.dataset.mode){mode=Number(b.dataset.mode);go(times[mode])}
+    else if(b.dataset.pt){stop();selected=selected===+b.dataset.pt?0:+b.dataset.pt;render()}
+    else switch(b.id){
+      case 'md-follow':selected=0;render();break;
+      case 'md-prev':go(i-1);break;
+      case 'md-next':go(i+1);break;
+      case 'md-ng':go(t.fail);break;
+      case 'md-play':if(timer){stop();render()}else go(i===t.frames.length-1?0:i===t.fail?i+1:i,true);break;
+      case 'md-start': go(0);break;
+      case 'md-end':go(t.frames.length-1);break;
+    }
+    save();
+  });
+  el('range').addEventListener('input',e=>go(+e.target.value));
+  el('range').addEventListener('change',save);
+  window.addEventListener('openai:set_globals',e=>restore(e.detail?.globals?.widgetState));
+  render();restore(window.openai?.widgetState);
+})();
+</script>
+</body></html>

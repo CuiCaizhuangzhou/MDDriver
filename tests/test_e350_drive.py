@@ -200,12 +200,21 @@ class DriveTests(unittest.TestCase):
         store = Store(Path(self.enterContext(tempfile.TemporaryDirectory())) / "live.sqlite3")
         self.controller.prepare = lambda op: (self.link, store, self.binding)
 
-        def complete(*args):
-            self.link.values[drive.COUNT] = 1
-            return "finished"
+        value = self.link.value
 
-        self.link.read = lambda reg, n: struct.pack(">HHIHH", 0, 501, 140, 707, 0)
-        with patch.object(self.controller, "watch", side_effect=complete):
+        def read_word(reg, *args, **kwargs):
+            self.assertNotEqual(reg, drive.COUNT)
+            return value(reg, *args, **kwargs)
+
+        def result(reg, n):
+            self.assertEqual((reg, n), (0x20C8, 6))
+            self.assertEqual(self.link.writes[-1], (drive.DI, drive.OFF))
+            self.assertEqual(self.controller.state()["rpm"], 0)
+            return struct.pack(">HHIHH", 0, 501, 140, 707, 0)
+
+        self.link.value = read_word
+        self.link.read = result
+        with patch.object(self.controller, "watch", return_value="finished"):
             data = self.execute("tighten", torque=500, speed=200)
         self.assertEqual(data["result"]["torque"], 0.501)
         store.commit(self.limits["device"], 1, 1, 1)

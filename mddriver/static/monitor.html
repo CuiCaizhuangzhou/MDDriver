@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>任务进度 · MDDriver</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/job-progress.css">
+  <script src="/job-progress.js" defer></script>
+</head>
+<body class="io-page">
+  <header class="masthead">
+    <div class="shell masthead-content">
+      <div class="identity"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>MDDriver</div>
+      <a class="api-link" href="/tasks">返回手动任务台</a>
+    </div>
+  </header>
+  <main class="shell">
+    <h1>任务进度</h1>
+    <section id="job-status" aria-label="机器人 IO 反馈">
+      <p>等待读取机械臂 IO…</p>
+    </section>
+    <p class="io-foot">钉号从 0 开始。未运行时显示寄存器原值，拧紧动作结束不代表扭矩合格。</p>
+  </main>
+</body>
+</html>

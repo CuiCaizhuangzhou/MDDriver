@@ -1,4 +1,5 @@
 const byId = (id) => document.getElementById(id);
+const ioReadOnly = document.body.hasAttribute('data-io-read-only');
 const program = byId('program-id');
 const plate = byId('plate-id');
 const power = byId('power-action');
@@ -24,6 +25,7 @@ const agv = devices.agv;
 let programs = [];
 let plates = [];
 let homeTask = null;
+let stationTasks = [];
 let catalogLoaded = false;
 let pending = false;
 let serverTask = null;
@@ -48,6 +50,7 @@ setInterval(() => {
 }, 10000);
 
 async function request(path, body) {
+  if (ioReadOnly && body !== undefined) throw new Error('只读采集期间禁止下发操作');
   const options = body === undefined ? { signal: AbortSignal.timeout(10000) } : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   };
@@ -62,6 +65,7 @@ async function readCatalog() {
     programs = actions.data.programs;
     plates = samples.data.plates;
     homeTask = actions.data.home || null;
+    stationTasks = actions.data.station_tasks || [];
     catalogLoaded = true;
     byId('catalog-error').hidden = true;
   } catch {
@@ -245,7 +249,7 @@ function renderEndpoint(name, device) {
   const vehicle = agv.fresh && agv.sample.status;
   const busy = queue?.active || serverTask?.http_status === null || arm?.running || arm?.paused ||
     (vehicle && (!vehicle.speed.is_stop || ![0, 4, 5, 6].includes(vehicle.navigation.task_status)));
-  const locked = pending || !config || Boolean(busy);
+  const locked = ioReadOnly || pending || !config || Boolean(busy);
   const session = byId(`${name}-session`);
   session.dataset.state = error ? 'error' : fresh ? 'online' : 'offline';
   session.textContent = error ? '反馈异常' : !config ? '读取中' : connected ? '已连接' : '未连接';
@@ -317,6 +321,13 @@ function renderDevice(name, device, describe, warning) {
   const state = byId(`${name}-state`);
   const note = byId(`${name}-note`);
   renderEndpoint(name, device);
+  if (ioReadOnly && device === agv) {
+    byId('agv-endpoint').textContent = '只读采集期间未连接底盘';
+    byId('agv-endpoint-form').hidden = true;
+    state.textContent = '导航已禁用';
+    note.textContent = '';
+    return;
+  }
   byId(`${name}-endpoint`).textContent = config?.endpoint || '尚未配置地址';
   state.dataset.state = fresh ? (warning(sample.status) ? 'warning' : 'ready') : 'unknown';
   state.textContent = fresh ? describe(sample.status) : (error || config?.session_connected ? '当前状态未知' : '未连接');
@@ -367,7 +378,7 @@ function renderBlocker(id, message) {
 function renderRobotControls() {
   const { config, sample, fresh } = robot;
   const status = sample?.status;
-  const blocked = pending ? '正在处理请求'
+  const blocked = ioReadOnly ? '只读采集期间，机械臂控制已关闭。' : pending ? '正在处理请求'
     : !config?.session_connected ? '请先连接机械臂'
     : !fresh ? '等待机械臂实时反馈'
     : !status.remote || !status.safety_ok ? describeRobot(status)
@@ -415,6 +426,8 @@ function baseTaskText(task) {
     const plateText = params.int2 === null ? '' : ` · ${params.int2} 号盘`;
     return `视觉检测 · ${params.program_id} · ${item?.name ?? '程序'}${mode ? ` · ${mode[1]}` : ''}${plateText}`;
   }
+  const stationTask = stationTasks.find(({ kind }) => kind === task.kind);
+  if (stationTask) return stationTask.name;
   if (task.kind === 'home') return `回 Home · ${params.target_ids.join(' → ')}`;
   if (task.kind === 'navigate') return `AGV → ${params.target_ids.join(' → ')}`;
   const item = programs.find(({ program_id }) => program_id === params.program_id);
@@ -480,7 +493,7 @@ function renderQueue() {
   byId('task-queue').hidden = queue === null;
   if (!queue) return;
   renderControlLock();
-  byId('queue-recover').disabled = pending || Boolean(queue.active) || serverTask?.http_status === null
+  byId('queue-recover').disabled = ioReadOnly || pending || Boolean(queue.active) || serverTask?.http_status === null
     || !robot.config || !agv.config;
   const key = JSON.stringify([queue, programs, pending]);
   if (key === queueRenderKey) return;
@@ -488,7 +501,7 @@ function renderQueue() {
 
   const toggle = byId('queue-toggle');
   toggle.textContent = queue.paused ? '恢复调度' : '暂停调度';
-  toggle.disabled = pending;
+  toggle.disabled = ioReadOnly || pending;
   const state = byId('queue-state');
   state.textContent = queue.paused ? `${queue.pause_reason || '调度已暂停'} · ${queue.pending.length} 条等待`
     : (queue.active ? `正在调度 · ${queue.pending.length} 条等待` : (queue.pending.length ? `${queue.pending.length} 条等待` : '队列空闲'));
@@ -528,6 +541,11 @@ function renderPreview() {
   const toggle = byId('preview-toggle');
   const text = byId('preview-state');
   const open = byId('preview-open');
+  if (ioReadOnly) {
+    toggle.hidden = open.hidden = byId('preview-note').hidden = true;
+    text.textContent = '只读采集期间未启用相机';
+    return;
+  }
   if (!state) {
     text.dataset.state = 'unknown';
     text.textContent = preview.error || '读取状态中';
@@ -549,8 +567,10 @@ function render() {
   renderRobotControls();
   renderDevice('agv', agv, describeAgv, (status) => status.emergency.active || !status.speed.is_stop || [1, 2, 3, 5].includes(status.navigation.task_status));
   const options = programs.map(({ program_id, name }) => [program_id, `${program_id} · ${name}`]);
+  for (const task of stationTasks) options.push([task.kind, task.name]);
   if (homeTask) options.push([homeTask.kind, homeTask.name]);
   setOptions(program, '选择任务', options);
+  const stationTask = stationTasks.find(({ kind }) => kind === program.value);
   const returningHome = program.value === homeTask?.kind;
   const selected = programs.find(({ program_id }) => program_id === Number(program.value));
   const requiresPlate = selected?.requires_plate === true;
@@ -563,10 +583,10 @@ function render() {
   setOptions(int3, defaultInt3 ? `默认 · ${defaultInt3[1]}` : '选择检测类型', int3Options);
   byId('int3-field').hidden = int3Options.length === 0;
   int3.disabled = pending || int3Options.length === 0;
-  const needsStation = !returningHome && Boolean(selected?.station);
-  byId('calibration-field').hidden = !needsStation;
-  forceCalibration.disabled = pending || !needsStation;
-  if (!needsStation) forceCalibration.checked = false;
+  const canCalibrate = selected && selected.program_id !== 1; // Exclude IDLE and non-program tasks.
+  byId('calibration-field').hidden = !canCalibrate;
+  forceCalibration.disabled = pending || !canCalibrate;
+  if (!canCalibrate) forceCalibration.checked = false;
   const allowedPlates = plates.filter((item) => !selected?.capability || item[selected.capability] === true);
   setOptions(plate, '选择测试盘', allowedPlates.map(({ int2, name }) => [int2, `${int2} · ${name || '名称未登记'}`]));
   byId('plate-field').hidden = !requiresPlate;
@@ -574,12 +594,16 @@ function render() {
   program.disabled = pending || !catalogLoaded;
   plate.disabled = pending || !requiresPlate;
   power.disabled = pending || powerOptions.length === 0;
-  byId('program-station').textContent = returningHome
+  byId('program-station').textContent = stationTask
+    ? `AGV 前往 ${stationTask.station}。确认机械臂已停稳后直接出发，无需回原点。`
+    : returningHome
     ? `Home 工位 ${homeTask.station}，移动前由服务确认机械臂 IDLE。`
     : selected
     ? (selected.station ? `需要 ${selected.station}。跨站时先导航，到站后自动启用二次定位。` : '此程序可在当前站点执行。')
     : '选择任务后显示所需工位。';
-  byId('program-confirm-text').textContent = returningHome
+  byId('program-confirm-text').textContent = stationTask
+    ? `我已确认现场允许 AGV 前往 ${stationTask.station}`
+    : returningHome
     ? '我已确认现场允许返回 Home' : '我已确认现场允许执行此程序';
   const waiting = serverTask?.http_status === null;
   const taskLabel = serverTask?.path === '/api/agv/navigate' ? 'AGV 导航' : '执行程序';
@@ -589,12 +613,12 @@ function render() {
   renderBlocker('server-task', taskHint);
   const deviceBlocker = pending ? '正在处理请求' : (queue ? '' : (waiting ? serverTask.message : controlBlockers()));
   const visionTask = !returningHome && VISION_PROGRAMS.includes(Number(program.value));
-  const selectionBlocker = returningHome ? (queue ? '' : '正在读取任务队列')
+  const selectionBlocker = stationTask || returningHome ? (queue ? '' : '正在读取任务队列')
     : !selected ? '请选择任务' : (requiresPlate && !plate.value ? '请选择测试盘'
     : int3Options.length && !defaultInt3 && !int3.value ? '请选择检测类型'
     : visionTask && !queue ? '视觉任务需要启用任务队列'
     : visionTask && preview.state && !preview.state.cameras_available ? '未配置相机服务，无法执行视觉任务' : '');
-  const programBlocker = deviceBlocker || selectionBlocker;
+  const programBlocker = ioReadOnly ? '只读采集中，可查看任务参数，暂不允许下发。' : deviceBlocker || selectionBlocker;
   renderBlocker('program-blocker', programBlocker);
   programConfirm.disabled = Boolean(programBlocker);
   if (programConfirm.disabled) programConfirm.checked = false;
@@ -696,6 +720,11 @@ byId('robot-control-form').addEventListener('submit', (event) => {
 byId('program-form').addEventListener('submit', (event) => {
   event.preventDefault();
   if (byId('program-submit').disabled) return;
+  const stationTask = stationTasks.find(({ kind }) => kind === program.value);
+  if (stationTask) {
+    submit('/api/tasks', { kind: stationTask.kind, confirmed: true }, `正在加入“${stationTask.name}”任务…`);
+    return;
+  }
   if (program.value === homeTask?.kind) {
     submit('/api/tasks', { kind: homeTask.kind, confirmed: true }, '正在加入回 Home 任务…');
     return;

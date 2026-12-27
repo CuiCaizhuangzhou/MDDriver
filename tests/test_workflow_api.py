@@ -22,18 +22,19 @@ class WorkflowApiTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("mddriver.modbus.sleep"))
         inputs = Inputs(pause=5, stop=1)
-        self.robot = self.enterContext(FlexivSimulator(
-            route_index=2, run_seconds=0.4, inputs=inputs, plans_without_route=(1, 2),
-        ))
+        self.robot = self.enterContext(
+            FlexivSimulator(route_index=2, run_seconds=0.4, inputs=inputs, plans_without_route=(1, 2))
+        )
         self.vehicle = self.enterContext(SeerSimulator())
         config = RobotConfig(
             host="127.0.0.1", port=self.robot.port, route_index=2, inputs=inputs, exclusive_control_word=True
         )
         agv_config = AgvConfig(host="127.0.0.1", **self.vehicle.ports)
-        self.server = self.enterContext(WebServer(
-            0, RobotController(config), allow_start=True,
-            agv_controller=AgvController(agv_config), managed=True,
-        ))
+        self.server = self.enterContext(
+            WebServer(
+                0, RobotController(config), allow_start=True, agv_controller=AgvController(agv_config), managed=True
+            )
+        )
         worker = Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         worker.start()
         self.addCleanup(worker.join)
@@ -63,16 +64,16 @@ class WorkflowApiTests(unittest.TestCase):
             with_http.close()
 
     def start(self, program_id, int2=None):
-        return self.request("/api/programs/start", {
-            "confirmed": True, "connection_id": self.robot_revision,
-            "program_id": program_id, "int2": int2,
-        })
+        return self.request(
+            "/api/programs/start",
+            {"confirmed": True, "connection_id": self.robot_revision, "program_id": program_id, "int2": int2},
+        )
 
     def navigate(self, station, **options):
-        return self.request("/api/agv/navigate", {
-            "confirmed": True, "connection_id": self.agv_revision,
-            "target_ids": [station], **options,
-        })
+        return self.request(
+            "/api/agv/navigate",
+            {"confirmed": True, "connection_id": self.agv_revision, "target_ids": [station], **options},
+        )
 
     def wait_for_navigation(self):
         deadline = monotonic() + 3
@@ -110,9 +111,9 @@ class WorkflowApiTests(unittest.TestCase):
         return body
 
     def robot_control(self, action, **fields):
-        return self.request("/api/robot/control", {
-            "action": action, "connection_id": self.robot_revision, "confirmed": True, **fields,
-        })
+        return self.request(
+            "/api/robot/control", {"action": action, "connection_id": self.robot_revision, "confirmed": True, **fields}
+        )
 
     def test_robot_pause_keeps_queued_task_active_and_stop_cancels_it(self):
         model = self.robot.model
@@ -143,10 +144,10 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertEqual([task["id"] for task in view["pending"]], [waiting])
         self.assertEqual((view["history"][0]["id"], view["history"][0]["state"]), (first, "cancelled"))
         self.assertEqual([words[0] for addr, words in model.writes if addr == 20], [8])
-        self.assertEqual([item for item in model.write_log if item[0] == 0x05], [
-            (5, 69, (0,)), (5, 69, (1,)), (5, 69, (0,)),
-            (5, 65, (0,)), (5, 65, (1,)), (5, 65, (0,)),
-        ])
+        self.assertEqual(
+            [item for item in model.write_log if item[0] == 0x05],
+            [(5, 69, (0,)), (5, 69, (1,)), (5, 69, (0,)), (5, 65, (0,)), (5, 65, (1,)), (5, 65, (0,))],
+        )
 
     def test_robot_clear_errors_verifies_fault_feedback_and_validates_requests(self):
         model = self.robot.model
@@ -179,7 +180,7 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertEqual(code, 200, result)
         self.assertTrue(result["status"]["running"])
         self.assertFalse(result["status"]["paused"])
-        self.assertEqual(model.write_log[len(previous_writes):], [(5, 64, (0,)), (5, 64, (1,)), (5, 64, (0,))])
+        self.assertEqual(model.write_log[len(previous_writes) :], [(5, 64, (0,)), (5, 64, (1,)), (5, 64, (0,))])
         self.assertEqual(self.robot_control("resume")[0], 409)
         view = self.queue_snapshot()
         self.assertEqual(view["active"]["id"], first)
@@ -218,11 +219,16 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertFalse(any(code in (3051, 3066) for code, _ in self.vehicle.model.commands))
 
     def recover(self, order, **overrides):
-        return self.request("/api/tasks/recover", {
-            "confirmed": True, "expected_order": order,
-            "connection_id": self.robot_revision, "agv_connection_id": self.agv_revision,
-            **overrides,
-        })
+        return self.request(
+            "/api/tasks/recover",
+            {
+                "confirmed": True,
+                "expected_order": order,
+                "connection_id": self.robot_revision,
+                "agv_connection_id": self.agv_revision,
+                **overrides,
+            },
+        )
 
     def wait_for_queue(self, ready):
         deadline = monotonic() + 6
@@ -257,12 +263,10 @@ class WorkflowApiTests(unittest.TestCase):
         discarded = self.enqueue("program", program_id=5, int2=1)
         last = self.enqueue("program", program_id=8, int2=1)
         before = [first, discarded, last]
-        self.assertEqual(self.request("/api/tasks/reorder", {
-            "task_ids": [first, last, discarded], "expected_order": before,
-        })[0], 200)
-        self.assertEqual(self.request("/api/tasks/reorder", {
-            "task_ids": before, "expected_order": before,
-        })[0], 409)
+        self.assertEqual(
+            self.request("/api/tasks/reorder", {"task_ids": [first, last, discarded], "expected_order": before})[0], 200
+        )
+        self.assertEqual(self.request("/api/tasks/reorder", {"task_ids": before, "expected_order": before})[0], 409)
         self.assertEqual(self.request("/api/tasks/cancel", {"task_id": discarded})[0], 200)
         code, data = self.request(f"/api/tasks/{discarded}")
         self.assertEqual(code, 200, data)
@@ -281,9 +285,10 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertEqual(view["history"][0]["state"], "completed")
         self.assertEqual(self.request("/api/tasks/resume", {})[0], 200)
         finished = self.wait_for_queue(lambda view: view["active"] is None and not view["pending"])
-        self.assertEqual([(task["id"], task["state"]) for task in finished["history"]], [
-            (last, "completed"), (first, "completed"), (discarded, "cancelled"),
-        ])
+        self.assertEqual(
+            [(task["id"], task["state"]) for task in finished["history"]],
+            [(last, "completed"), (first, "completed"), (discarded, "cancelled")],
+        )
         self.assertEqual([words[0] for addr, words in self.robot.model.writes if addr == 20], [4, 8])
 
     def test_recover_stale_navigation_only_after_timeout_and_safe_confirmation(self):
@@ -319,16 +324,14 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertEqual(self.robot.model.plan_id, 1)
         self.arrive("LM4")
         view = self.wait_for_queue(lambda view: len(view["history"]) == 2)
-        self.assertEqual([(task["id"], task["state"]) for task in view["history"]], [
-            (program, "completed"), (driving, "completed"),
-        ])
+        self.assertEqual(
+            [(task["id"], task["state"]) for task in view["history"]], [(program, "completed"), (driving, "completed")]
+        )
         self.assertEqual(self.robot.model.plan_id, 3)
         self.assertTrue(self.robot.model.control_word & (1 << 12))
 
     def test_home_api_selects_lm6_and_waits_for_arrival(self):
-        code, _ = self.request("/api/tasks", {
-            "kind": "home", "confirmed": True, "target_ids": ["LM4"],
-        })
+        code, _ = self.request("/api/tasks", {"kind": "home", "confirmed": True, "target_ids": ["LM4"]})
         self.assertEqual(code, 400)
         self.assertEqual(self.request("/api/tasks/pause", {})[0], 200)
         code, receipt = self.request("/api/tasks", {"kind": "home", "confirmed": True})
@@ -373,9 +376,9 @@ class WorkflowApiTests(unittest.TestCase):
         second = self.enqueue("program", program_id=9, int2=1)
         view = self.wait_for_queue(lambda snapshot: len(snapshot["history"]) == 2)
         self.assertFalse(view["paused"])
-        self.assertEqual([(task["id"], task["state"]) for task in view["history"]], [
-            (second, "completed"), (first, "completed"),
-        ])
+        self.assertEqual(
+            [(task["id"], task["state"]) for task in view["history"]], [(second, "completed"), (first, "completed")]
+        )
         self.assertEqual([words[0] for addr, words in self.robot.model.writes if addr == 20], [8, 9])
         status = self.request("/api/status")[1]["status"]
         self.assertEqual(status["plan_id"], 0)
@@ -388,9 +391,10 @@ class WorkflowApiTests(unittest.TestCase):
         on = self.enqueue("program", program_id=2, request_id="reader-default")
         self.assertEqual(on, self.enqueue("program", program_id=2, int2=1, request_id="reader-default"))
         view = self.wait_for_queue(lambda snapshot: len(snapshot["history"]) == 2)
-        self.assertEqual([(task["id"], task["state"], task["parameters"]["int2"]) for task in view["history"]], [
-            (on, "completed", 1), (off, "completed", 0),
-        ])
+        self.assertEqual(
+            [(task["id"], task["state"], task["parameters"]["int2"]) for task in view["history"]],
+            [(on, "completed", 1), (off, "completed", 0)],
+        )
         self.assertEqual([words for address, words in self.robot.model.writes if address == 24], [(0, 0), (1, 0)])
 
         code, result = self.start(2, 0)
@@ -469,7 +473,9 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertEqual(self.request("/api/tasks/pause", {})[0], 200)
         first = self.enqueue("program", program_id=4, int2=1)
         waiting = self.enqueue("program", program_id=5, int2=1)
-        with patch("mddriver.task_queue.QueueExecution._wait_for_program_completion", side_effect=TimeoutError("反馈超时")):
+        with patch(
+            "mddriver.task_queue.QueueExecution._wait_for_program_completion", side_effect=TimeoutError("反馈超时")
+        ):
             self.assertEqual(self.request("/api/tasks/resume", {})[0], 200)
             view = self.wait_for_queue(lambda view: view["paused"])
         self.assertEqual(view["pause_reason"], "反馈超时")
@@ -682,9 +688,11 @@ class WorkflowApiTests(unittest.TestCase):
         catalog = self.request("/api/programs")[1]
         programs = catalog["programs"]
         plates = self.request("/api/plates")[1]["plates"]
-        self.assertEqual([program["program_id"] for program in programs], list(range(1, 16)))
-        self.assertIsNone(programs[-1]["station"])
-        self.assertFalse(programs[-1]["requires_plate"])
+        self.assertEqual([program["program_id"] for program in programs], list(range(1, 18)))
+        self.assertEqual([p["name"] for p in programs[-3:]], ["电机装配", "导轨装配", "背板锁付"])
+        for program in programs[-3:]:
+            self.assertIsNone(program["station"])
+            self.assertFalse(program["requires_plate"])
         self.assertEqual(programs[11]["int3_options"], [[1, "开关机拍照"], [2, "stage 放入检测拍照"]])
         self.assertEqual(programs[11]["int3_default"], 1)
         self.assertEqual(catalog["home"], {"kind": "home", "name": "回 Home", "station": "LM6"})
@@ -696,9 +704,10 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertEqual([p["int2"] for p in plates if p["water"]], list(range(12, 19)))
         for invalid in (2, -1, True, "1"):
             self.assertEqual(self.start(2, invalid)[0], 400)
-            self.assertEqual(self.request("/api/tasks", {
-                "kind": "program", "confirmed": True, "program_id": 2, "int2": invalid,
-            })[0], 400)
+            self.assertEqual(
+                self.request("/api/tasks", {"kind": "program", "confirmed": True, "program_id": 2, "int2": invalid})[0],
+                400,
+            )
         self.assertIsNone(plates[-1]["button"])
         self.assertEqual(self.start(6, 4)[0], 400)
         self.assertEqual(self.start(11, 18)[0], 400)

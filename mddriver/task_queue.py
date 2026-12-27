@@ -14,7 +14,7 @@ from uuid import uuid4
 from .agv import AgvError, AgvRejected, parse_target_stations, validate_navigation_options
 from .config import VISION_DEFAULT_PULSE_SECONDS
 from .modbus import ModbusError
-from .programs import HOME_STATION, VISION_PROGRAMS, validate_int3, validate_program
+from .programs import HOME_STATION, STATION_TASKS, VISION_PROGRAMS, validate_int3, validate_program
 from .robot import StartRejected
 from .vision import VisionExecution
 from .workflow import ProgramStopped, WorkflowUnknown
@@ -140,6 +140,10 @@ def _parse_task(body: dict) -> tuple[str, dict, str | None]:
         if body.keys() - common:
             raise ValueError("回 Home 任务的站点由服务指定")
         return kind, {"target_ids": (HOME_STATION,)}, request_id
+    if isinstance(kind, str) and kind in STATION_TASKS:
+        if body.keys() - common:
+            raise ValueError("去工位任务的目标站点由服务指定")
+        return kind, {"target_ids": (STATION_TASKS[kind],)}, request_id
     if kind == "navigate":
         fields = {"target_ids", "source_id", "max_speed", "angle", "method"}
         if body.keys() - common - fields:
@@ -150,7 +154,7 @@ def _parse_task(body: dict) -> tuple[str, dict, str | None]:
             params["source_id"] = parse_target_stations([params["source_id"]])[0]
         validate_navigation_options(params.get("max_speed"), params.get("angle"), params.get("method"))
         return kind, params, request_id
-    raise ValueError("kind 必须是 program、home、navigate 或 vision")
+    raise ValueError("kind 必须是 program、home、go_lm1、go_lm2、navigate 或 vision")
 
 
 @dataclass(frozen=True)
@@ -193,6 +197,7 @@ class QueueExecution(VisionExecution):
             raise WorkflowUnknown("服务正在停止，任务执行结果待确认")
 
     def execute(self, task: QueuedTask) -> str:
+        self._task_id = task.id
         lock = self.server.workflow_command
         while not lock.acquire(timeout=0.2):
             self._check_execution_open()
@@ -226,7 +231,9 @@ class QueueExecution(VisionExecution):
                 self._wait_for_program_completion(program_id)
                 return f"程序 {program_id} 已确认完成"
             targets = params["target_ids"]
-            result, trip = self._execute_navigation(targets, params, allow_same_station=True)
+            result, trip = self._execute_navigation(
+                targets, params, allow_same_station=True, require_idle=task.kind not in STATION_TASKS
+            )
             if trip is None:
                 return result["message"]
             self._wait_for_arrival(trip, program_follows=False)
@@ -266,7 +273,9 @@ class TaskQueue:
 
     def view(self) -> dict:
         with self._condition:
+            job = self._server.progress
             return {
+                **({"job_progress": job.view if job else None} if self._server.progress_enabled else {}),
                 "paused": self._paused,
                 "pause_reason": self._pause_reason,
                 "active": self._active.view() if self._active is not None else None,
@@ -438,6 +447,9 @@ class TaskQueue:
             except Exception:
                 LOG.exception("队列任务 %s 异常中止", task.id)
                 state, message = "unknown", "任务异常中止，执行结果待确认"
+            if state != "completed" and self._server.progress and self._server.progress.task_id == task.id:
+                with self._server.operation:
+                    self._server.progress.end_unconfirmed("任务中断，工件结果需核对")
             with self._condition:
                 result = replace(task, state=state, message=message)
                 self._record_result(task, state, message)

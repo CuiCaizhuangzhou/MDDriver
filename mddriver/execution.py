@@ -6,6 +6,7 @@ from time import monotonic, sleep
 from typing import TYPE_CHECKING
 
 from .agv import AgvDispatchUnknown, AgvRejected, AgvStatus
+from .job_progress import PROGRAMS as PROGRESS_PROGRAMS, JobProgress
 from .programs import PROGRAMS, validate_int3, validate_program
 from .robot import RobotController, RobotStatus, StartRejected
 from .startup_diagnostics import record_startup
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 class WorkflowExecution:
     server: MDDriverRuntime
     _robot_stop_count: int | None = None
+    _task_id: str | None = None
 
     def _check_execution_open(self) -> None:
         pass
@@ -54,7 +56,7 @@ class WorkflowExecution:
         return result
 
     def _execute_navigation(
-        self, targets: tuple[str, ...], payload: dict, *, allow_same_station: bool = False
+        self, targets: tuple[str, ...], payload: dict, *, allow_same_station: bool = False, require_idle: bool = True
     ) -> tuple[dict, Navigation | None]:
         vehicle = self._preflight_vehicle("导航预检")
         robot = self._workflow_robot_status()
@@ -66,7 +68,7 @@ class WorkflowExecution:
             workflow.require_vehicle_ready(vehicle)
             workflow.require_robot_stopped(robot)
             return {"outcome": "completed", "message": f"AGV 已在 {targets[0]} 并停稳"}, None
-        return self._move_managed(targets, payload, vehicle, robot)
+        return self._move_managed(targets, payload, vehicle, robot, require_idle=require_idle)
 
     def _wait_for_previous_task(self) -> None:
         workflow = self.server.workflow
@@ -134,10 +136,18 @@ class WorkflowExecution:
                 workflow.force_calibration()
             routes = workflow.prepare_program(PROGRAMS[program_id], int2, robot, vehicle, connection.id, int3)
             connection.feedback.save(None)
+            track = self.server.progress_enabled and program_id in PROGRESS_PROGRAMS
+            baseline = controller.read_job_progress(program_id) if track else None
             started_at = monotonic()
             result = controller.start(routes=routes, plan_id=program_id)
             elapsed_ms = round((monotonic() - started_at) * 1000)
             workflow.record_start(program_id, result["outcome"], self._workflow_connection())
+            if self.server.progress_enabled and result["outcome"] == "started":
+                self.server.progress_connection = connection.id
+                self.server.progress = (
+                    JobProgress(program_id, self._task_id, baseline, self.server.publish_queue) if track else None
+                )
+                self.server.publish_queue()
         result.update(program_id=program_id, int2=int2, int3=int3, bool12=routes[-1].value)
         diagnostic = record_startup(controller.config, program_id, robot, result, elapsed_ms)
         if result["outcome"] == "unknown":
@@ -215,7 +225,13 @@ class WorkflowExecution:
             sleep(0.5)
 
     def _move_managed(
-        self, targets: tuple[str, ...], payload: dict, vehicle: AgvStatus, robot: RobotStatus
+        self,
+        targets: tuple[str, ...],
+        payload: dict,
+        vehicle: AgvStatus,
+        robot: RobotStatus,
+        *,
+        require_idle: bool = True,
     ) -> tuple[dict, Navigation]:
         workflow = self.server.workflow
         assert workflow is not None
@@ -227,7 +243,7 @@ class WorkflowExecution:
         source = vehicle.pose["current_station"]
         if payload.get("source_id") not in (None, "", source or "SELF_POSITION"):
             raise ValueError("起始站点与 AGV 实时站点不一致")
-        if workflow.idle_connection != connection:
+        if require_idle and workflow.idle_connection != connection:
             self._task_progress("正在启动机械臂 IDLE")
             idle = self._run_program(IDLE_PROGRAM, None)
             if idle["outcome"] == "unknown":
@@ -247,7 +263,7 @@ class WorkflowExecution:
             fresh = agv.read_status()
             robot = self._workflow_robot_status()
             self._check_tool_idle()
-            if workflow.prepare_navigation(robot, fresh, connection) != source:
+            if workflow.prepare_navigation(robot, fresh, connection, require_idle=require_idle) != source:
                 raise AgvRejected("准备导航期间 AGV 站点发生变化")
             try:
                 result = agv.navigate(
@@ -273,43 +289,17 @@ class WorkflowExecution:
 
         # Preserve movement invalidation even when the stop flag recovers.
         workflow.observe_vehicle(vehicle)
-        identity = (vehicle.info["amr_id"], vehicle.info["current_map"], vehicle.pose["current_station"])
-        navigation = (vehicle.navigation["task_status"], vehicle.navigation["target_id"])
-        stable = 0
-        for attempt in range(5):
-            workflow.log_vehicle(f"{stage} 停稳复核 {attempt}", vehicle)
-            if (
-                workflow.navigation is not None
-                or navigation[0] not in {0, 4}
-                or vehicle.emergency["active"]
-                or vehicle.location_status not in {1, 3}
-                or any(vehicle.speed[key] != 0 for key in ("vx", "vy", "w"))
-            ):
-                workflow.require_vehicle_ready(vehicle)
-                raise AgvRejected("AGV 停稳复核期间速度非零")
-            position = (vehicle.info["amr_id"], vehicle.info["current_map"], vehicle.pose["current_station"])
-            if position != identity or navigation != (
-                vehicle.navigation["task_status"], vehicle.navigation["target_id"]
-            ):
-                raise AgvRejected("AGV 停稳复核期间位置或导航状态变化")
-            stable = stable + 1 if vehicle.speed["is_stop"] else 0
-            if stable == 2:
-                workflow.log_vehicle(f"{stage} 连续两次停稳，复核通过", vehicle)
-                return vehicle
-            if attempt == 4:
-                break
-            sleep(0.2)
+
+        def read_next(delay: float) -> AgvStatus:
+            sleep(delay)
             self._check_execution_open()
-            try:
-                vehicle = self._workflow_agv_status()
-            except Exception:
-                workflow.log_vehicle(f"{stage} 复核读取失败，上次反馈", vehicle)
-                raise
+            fresh = self._workflow_agv_status()
             if self._workflow_connection() != connections:
                 raise AgvRejected("AGV 停稳复核期间设备连接变化")
-            workflow.observe_vehicle(vehicle)
-        workflow.log_vehicle(f"{stage} 停稳复核未通过", vehicle)
-        raise AgvRejected("AGV 未连续两次确认停稳，请核对设备状态")
+            workflow.observe_vehicle(fresh)
+            return fresh
+
+        return workflow.recheck_vehicle_stop(stage, vehicle, read_next)
 
     def _workflow_agv_status(self) -> AgvStatus:
         connection = self.server.agv_connection
@@ -327,7 +317,9 @@ class WorkflowExecution:
             self._check_robot_stop(controller)
             if controller.blocked_reason is not None:
                 raise StartRejected(controller.blocked_reason)
-            return controller.read_status()
+            robot = controller.read_status()
+            self.server.observe_job(robot)
+            return robot
 
     def _check_robot_stop(self, controller: RobotController) -> None:
         if self._robot_stop_count is not None and controller.stop_count != self._robot_stop_count:

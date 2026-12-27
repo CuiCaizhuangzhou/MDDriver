@@ -59,14 +59,26 @@ def result_name(code):
     return labels[code] if code < len(labels) else f"未知 ({code})"
 
 
-def task(payload):
+def verdict(code, torque, target_torque):
+    """Use register units for comparison. Keep the driver's code intact."""
+    ok = code == 0 and bool(target_torque) and torque >= target_torque
+    if code or ok:
+        result = result_name(code)
+    elif not target_torque:
+        result = "目标待核对"
+    else:
+        result = "扭矩不足"
+    return {"target_torque": target_torque / 1000 if target_torque else None, "ok": ok, "result": result}
+
+
+def task(payload, *, target_torque=None):
     number, torque, angle, elapsed, code = struct.unpack(">HHIHH", payload)
     return {
         "number": number,
         "torque": torque / 1000,
         "angle": angle / 10,
         "elapsed": elapsed,
-        "result": result_name(code),
+        **(verdict(code, torque, target_torque) if target_torque is not None else {"result": result_name(code)}),
         "code": code,
     }
 

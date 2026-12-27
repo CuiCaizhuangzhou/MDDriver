@@ -2,14 +2,17 @@
 
 import csv
 import io
+import sqlite3
 import struct
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
 from mddriver.e350.history import Recorder, Store
+from mddriver.e350.telemetry import ExceptionResponse
 
 RESULT = struct.pack(">HHIHH", 4, 625, 65537, 913, 2)
 
@@ -40,6 +43,68 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual([r["counter"] for r in rows], [7, 6])
         self.assertEqual([rows[0][k] for k in ("torque", "angle", "elapsed", "result")], [0.625, 6553.7, 913, "滑牙"])
         self.assertEqual(self.monitor.read.call_args.args[3:], (0x20D7, 2))
+
+    def test_direct_completions_rebaseline_only_their_station_even_after_restart(self):
+        device = "/dev/ttyUSB0"
+        self.poll(10)
+        self.db.commit(device, 2, 35, 0)
+        self.db.record_completion(device, 1, 1000, RESULT, 500)
+        self.db.record_completion(device, 1, 2000, RESULT, 500)
+        self.assertEqual(self.db.previous(device, 2), 35)
+        self.rec.store = Store(self.db.path)
+        self.poll(12)
+        self.poll(12)
+        result = self.db.query("")
+        self.assertEqual((result["total"], result["missed"]), (2, 0))
+        self.assertEqual([r["stamp"] for r in result["rows"]], [2000, 1000])
+        self.assertTrue(all(r["counter"] is None for r in result["rows"]))
+        raw = b"".join(self.db.query("", True)).decode("utf-8-sig")
+        self.assertEqual([row[7] for row in list(csv.reader(io.StringIO(raw)))[1:]], ["", ""])
+        self.poll(13, RESULT, 13)
+        result = self.db.query("")
+        self.assertEqual((result["total"], result["rows"][0]["counter"]), (3, 13))
+
+    def test_targets_survive_reopen_and_csv_keeps_raw_driver_code(self):
+        for n, (torque, target, code) in enumerate(
+            [(69, 1400, 0), (128, 1400, 0), (1400, 1400, 0), (1400, 1401, 0), (1402, 1400, 0), (1402, 1400, 2)], 1
+        ):
+            self.db.record_completion("tool", 1, n, struct.pack(">HHIHH", 0, torque, 600, 100, code), target)
+        saved = Store(self.db.path)
+        data = saved.query("")
+        self.assertEqual((data["total"], data["ok"]), (6, 2))
+        self.assertEqual(
+            [r["result"] for r in data["rows"]], ["滑牙", "正常", "扭矩不足", "正常", "扭矩不足", "扭矩不足"]
+        )
+        self.assertEqual([r["ok"] for r in data["rows"]], [False, True, False, True, False, False])
+        self.assertEqual(saved.query("start=1&end=3")["ok"], 0)
+        rows = list(csv.reader(io.StringIO(b"".join(saved.query("", True)).decode("utf-8-sig"))))
+        self.assertEqual(rows[-1][6], "扭矩不足")
+        self.assertEqual(rows[-1][-2:], ["1.400", "0"])
+
+    def test_legacy_rows_without_targets_are_preserved_but_not_certified(self):
+        path = Path(self.tmp.name) / "old.sqlite3"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""CREATE TABLE records(id INTEGER PRIMARY KEY, stamp, unit, device, counter,
+                          number, torque, angle, elapsed, code, gap)""")
+            db.execute("INSERT INTO records VALUES (1,1000,1,'tool',-1,0,69,100002,3190,0,0)")
+        saved = Store(path)
+        saved.record_completion("tool", 1, 2000, struct.pack(">HHIHH", 0, 1400, 900, 300, 0), 1400)
+        data = Store(path).query("")
+        self.assertEqual((data["total"], data["ok"]), (2, 1))
+        old = data["rows"][-1]
+        self.assertEqual((old["id"], old["torque"], old["code"], old["result"]), (1, 0.069, 0, "目标待核对"))
+        self.assertIsNone(old["target_torque"])
+
+    def test_external_results_use_the_result_slot_target_or_remain_unverified(self):
+        payload = struct.pack(">HHIHH", 4, 625, 65537, 913, 0)
+        self.poll(1)
+        self.poll(2, payload, struct.pack(">H", 626), 2)
+        self.assertEqual(self.monitor.read.call_args_list[-2].args[3:], (0xE12C + 400, 1))
+        self.poll(3, payload, struct.pack(">H", 625), 3)
+        self.poll(4, payload, ExceptionResponse("unsupported"), 4)
+        data = self.db.query("")
+        self.assertEqual((data["total"], data["ok"]), (3, 1))
+        self.assertEqual([r["result"] for r in data["rows"]], ["目标待核对", "正常", "扭矩不足"])
 
     def test_race_timeout_reset_gap_and_wrap(self):
         self.poll(12)

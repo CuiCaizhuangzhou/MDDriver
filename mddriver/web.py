@@ -39,8 +39,17 @@ from .config import (
 from .endpoints import save_endpoint
 from .events import EventBus
 from .execution import WorkflowExecution
+from .job_progress import (
+    FIRST_OUTPUT,
+    PROGRAMS as PROGRESS_PROGRAMS,
+    PROGRESS_END,
+    PROGRESS_START,
+    JobProgress,
+    Reading,
+    decode_outputs,
+)
 from .modbus import ModbusError
-from .programs import HOME_STATION, PLATES, PROGRAMS
+from .programs import HOME_STATION, PLATES, PROGRAM_SHORTCUTS, PROGRAMS, STATION_TASKS
 from .robot import RobotController, RobotControlUnknown, RobotStatus, StartRejected
 from .task_queue import QueueConflict, TaskQueue
 from .vision import VisionCoordinator
@@ -57,9 +66,12 @@ ASSETS = {
 }
 TASK_ASSETS = {
     "/tasks": ("tasks.html", "text/html; charset=utf-8"),
+    "/monitor": ("monitor.html", "text/html; charset=utf-8"),
     "/styles.css": ASSETS["/styles.css"],
     "/tasks.css": ("tasks.css", "text/css; charset=utf-8"),
     "/tasks.js": ("tasks.js", "text/javascript; charset=utf-8"),
+    "/job-progress.js": ("job-progress.js", "text/javascript; charset=utf-8"),
+    "/job-progress.css": ("job-progress.css", "text/css; charset=utf-8"),
     "/e350.js": ("e350.js", "text/javascript; charset=utf-8"),
 }
 ROBOT_POST = {
@@ -72,10 +84,20 @@ ROBOT_POST = {
     "/api/disconnect",
     "/api/robot/control",
 }
-AGV_POST = {"/api/agv/connection/save", "/api/agv/connection", "/api/agv/settings", "/api/agv/disconnect", "/api/agv/navigate", "/api/agv/control"}
+AGV_POST = {
+    "/api/agv/connection/save",
+    "/api/agv/connection",
+    "/api/agv/settings",
+    "/api/agv/disconnect",
+    "/api/agv/navigate",
+    "/api/agv/control",
+}
 AGV_NAVIGATION_CONTROLS = ("pause", "resume", "cancel")
 DIRECT_TASKS = {"/api/programs/start", "/api/agv/navigate"}
-TASK_SUBMISSIONS = {"/api/tasks": "task_update", "/api/tasks/program-15": "program_15_update"}
+TASK_SUBMISSIONS = {
+    "/api/tasks": "task_update",
+    **{path: f"program_{pid}_update" for path, pid in PROGRAM_SHORTCUTS.items()},
+}
 QUEUE_POST = {
     *TASK_SUBMISSIONS,
     "/api/tasks/reorder",
@@ -244,6 +266,7 @@ class MDDriverRuntime:
         preview_gate: PreviewGate | None = None,
         webhook_config: Path | None = None,
         e350_config: Path | None = None,
+        job_progress: bool = False,
     ):
         if lan_network is not None and (not managed or IPv4Address(listen) not in lan_network):
             raise ValueError("局域网监听需要启用流程联锁，且监听地址须属于指定网段")
@@ -251,6 +274,12 @@ class MDDriverRuntime:
             raise ValueError("指定局域网地址时须配置访问网段，全部接口监听须启用流程 API")
         self.listen = listen
         self.managed = managed
+        self.io_read_only = controller is not None and controller.io_read_only is True
+        if self.io_read_only:
+            if not managed or any((agv_controller, webhook_config, camera_hub, e350_config)):
+                raise ValueError("只读采集仅支持独立机械臂流程服务")
+            allow_start = can_configure = can_configure_agv = False
+            job_progress = True
         forward_port = os.getenv("MDDRIVER_LOOPBACK_PORT") if managed else None
         self.loopback_port = int(forward_port) if forward_port else None
         if self.loopback_port is not None and not 1 <= self.loopback_port <= 65535:
@@ -267,7 +296,7 @@ class MDDriverRuntime:
             raise ValueError("Webhook 和 E350 需要 --managed-api")
         self.webhooks = Webhooks(webhook_config) if webhook_config else None
         self.e350 = None
-        if managed:
+        if managed and not self.io_read_only:
             from .e350.service import E350Service
 
             try:
@@ -279,6 +308,10 @@ class MDDriverRuntime:
         self.vision = VisionCoordinator(self._publish_vision, self.webhooks) if managed else None
         self.workflow = Workflow() if managed else None
         self.workflow_command = Lock()
+        self.progress_enabled = managed and job_progress
+        self.progress: JobProgress | None = None
+        self.progress_connection: int | None = None
+        self._io_snapshot: dict | None = None
         self.startup_failure: dict | None = None
         self._task_report: TaskReport | None = None
         self.task_queue: TaskQueue | None = None
@@ -298,6 +331,8 @@ class MDDriverRuntime:
         self.agv_command_pending = Lock()
         if managed:
             self.task_queue = TaskQueue(self)
+            if self.io_read_only:
+                self.task_queue.pause()
             self._robot_keepalive_thread = Thread(
                 target=self._keep_robot_session, name="mddriver-modbus-keepalive", daemon=True
             )
@@ -362,6 +397,91 @@ class MDDriverRuntime:
         if queue is not None:
             self.events.publish("queue", queue.view())
 
+    def progress_payload(self, *, monitor: bool = False) -> dict:
+        if not self.io_read_only and not monitor:
+            job = self.progress
+            return {"enabled": self.progress_enabled, "job_progress": job.view if job else None}
+        snapshot = self._io_snapshot
+        connected = self.connection.session_connected
+        if (
+            not connected
+            or not snapshot
+            or snapshot["connection"] != self.connection.id
+            or monotonic() - snapshot["time"] >= 3 * FEEDBACK_INTERVAL
+        ):
+            snapshot = None
+        return {
+            "enabled": self.progress_enabled,
+            "read_only": self.io_read_only,
+            "connected": connected,
+            "sample": snapshot["sample"] if snapshot else None,
+            "job_progress": snapshot["job"].view if snapshot and snapshot["job"] else None,
+        }
+
+    def _observe_io(self, status: RobotStatus | None) -> None:
+        """Publish raw values even when idle, but never infer activity from a retained plan ID."""
+        snapshot = self._io_snapshot
+        previous = snapshot["job"] if snapshot and snapshot["connection"] == self.connection.id else None
+        if status is None or PROGRESS_START not in status.registers:
+            self._io_snapshot = None
+            if self.io_read_only and self.progress:
+                self.progress = None
+                self.publish_queue()
+            return
+        values = decode_outputs(tuple(status.registers[i] for i in range(PROGRESS_START, PROGRESS_END)))
+        sample = {
+            "sampled_at": self.connection.feedback.sampled_at,
+            "plan_id": status.plan_id,
+            "running": status.running,
+            "paused": status.paused,
+            "fault": status.fault,
+            "remote": status.remote,
+            "safety_ok": status.safety_ok,
+            "outputs": {f"IntOut{i}": value for i, value in enumerate(values, FIRST_OUTPUT)},
+        }
+        program = status.plan_id
+        job = None
+        if (
+            program is not None
+            and program in PROGRESS_PROGRAMS
+            and (status.running or status.paused)
+            and not status.fault
+        ):
+            job = previous
+            if not job or job.program != program or job.closed:
+                job = JobProgress(program, None, None, self.publish_queue if self.io_read_only else lambda: None)
+            start = job.spec.first_output - FIRST_OUTPUT
+            reading = job.spec.decode(values[start : start + job.spec.words // 2])
+            job.observe(reading, paused=status.paused, passive=True)
+        self._io_snapshot = {"time": monotonic(), "connection": self.connection.id, "sample": sample, "job": job}
+        # In control mode only a confirmed start can own the queue/driver result binding.
+        if self.io_read_only and previous is not job:
+            self.progress = job
+            self.publish_queue()
+
+    def observe_job(self, status: RobotStatus) -> Reading | None:
+        """Caller owns operation. Only a fresh in-progress tightening can identify a tool request."""
+        job = self.progress
+        if not job or job.closed:
+            return None
+        connection = self.connection
+        controller = connection.controller
+        moving = status.running or status.paused
+        if not controller or connection.id != self.progress_connection or not connection.session_connected:
+            job.end_unconfirmed("机械臂连接已变化，需核对工件")
+        elif (
+            status.fault
+            or not status.remote
+            or not status.safety_ok
+            or (status.plan_id != job.program and (moving or status.plan_id != 0))
+        ):
+            job.end_unconfirmed("程序或设备状态异常，需核对工件")
+        else:
+            reading = controller.read_job_progress(job.program)
+            if job.observe(reading, paused=status.paused, stopped=not moving):
+                return job.current
+        return None
+
     def publish_preview(self) -> None:
         self.events.publish("preview", {"ok": True, **self.preview_gate.state(self.camera_hub)})
 
@@ -421,11 +541,7 @@ class MDDriverRuntime:
                 "status": status,
                 "sampled_at": feedback.sampled_at,
             }
-        return {
-            "config": self.endpoint_config(connection),
-            "sample": sample,
-            "error": feedback.error,
-        }
+        return {"config": self.endpoint_config(connection), "sample": sample, "error": feedback.error}
 
     def sse_snapshot(self) -> dict:
         queue = self.task_queue
@@ -453,16 +569,32 @@ class MDDriverRuntime:
         try:
             connection = self.connection
             controller = connection.controller
-            if controller is None or not connection.session_connected:
+            if controller is None or (not self.io_read_only and not connection.session_connected):
+                if self.progress:
+                    self.progress.end_unconfirmed("机器人连接中断，保留上次确认值")
                 return FEEDBACK_INTERVAL
             remaining = connection.feedback.next_poll - monotonic()
             if remaining > 0:
                 return remaining
             self.poll_in_progress.set()
             try:
-                connection.feedback.save(asdict(controller.read_status()))
+                if self.io_read_only and not connection.session_connected:
+                    status = controller.connect()
+                elif self.progress_enabled and not self.io_read_only:
+                    status = controller.read_status(monitor=True)
+                else:
+                    status = controller.read_status()
+                connection.feedback.save(asdict(status))
+                if self.progress_enabled:
+                    self._observe_io(status)
+                if not self.io_read_only:
+                    self.observe_job(status)
             except ModbusError as exc:
                 connection.feedback.save(None, error=str(exc))
+                if self.progress_enabled:
+                    self._observe_io(None)
+                if self.progress:
+                    self.progress.end_unconfirmed("机械臂反馈中断，保留上次确认值")
                 LOG.warning("Modbus 保活读取失败：%s", exc)
             except StartRejected:
                 # The controller already owns its session for another operation.
@@ -554,7 +686,10 @@ class DeviceService(WorkflowExecution):
         if self.server.workflow is None:
             self.not_found()
             return
-        self._json(HTTPStatus.OK, {"ok": True, "mode": "managed", "programs": "/api/programs", "plates": "/api/plates"})
+        data = {"ok": True, "mode": "managed", "programs": "/api/programs", "plates": "/api/plates"}
+        if self.server.io_read_only:
+            data["read_only"] = True
+        self._json(HTTPStatus.OK, data)
 
     def tasks_current(self) -> None:
         if self.server.workflow is None:
@@ -585,10 +720,16 @@ class DeviceService(WorkflowExecution):
         }
         if self.server.workflow is not None:
             catalog["home"] = {"kind": "home", "name": "回 Home", "station": HOME_STATION}
+            catalog["station_tasks"] = [
+                {"kind": kind, "name": f"去 {station}", "station": station} for kind, station in STATION_TASKS.items()
+            ]
         self._json(HTTPStatus.OK, catalog)
 
     def plates(self) -> None:
-        self._json(HTTPStatus.OK, {"plates": [{"int2": key, "standard": plate.standard, **asdict(plate)} for key, plate in PLATES.items()]})
+        self._json(
+            HTTPStatus.OK,
+            {"plates": [{"int2": key, "standard": plate.standard, **asdict(plate)} for key, plate in PLATES.items()]},
+        )
 
     def robot_config(self) -> None:
         self._json(HTTPStatus.OK, self.server.endpoint_config(self.server.connection))
@@ -663,6 +804,15 @@ class DeviceService(WorkflowExecution):
 
     def _get_status(self, *, include_plan_id: bool, poll_revision: int | None = None) -> None:
         polling = poll_revision is not None
+        if self.server.io_read_only:
+            connection = self.server.connection
+            if polling and connection.id != poll_revision:
+                self._error(HTTPStatus.CONFLICT, "当前连接已变化，请重新加载页面")
+            elif self.server.progress_payload()["sample"] is None:
+                self._error(HTTPStatus.BAD_GATEWAY, "暂未取得稳定的 IO 反馈")
+            else:
+                self._poll_reply(connection, connection.feedback.for_request(include_plan_id))
+            return
         if (polling and self.server.command_pending.locked()) or not self.server.operation.acquire(blocking=False):
             if polling and self.server.connection.id != poll_revision:
                 self._error(HTTPStatus.CONFLICT, "当前连接已变化，请重新加载页面")
@@ -696,6 +846,8 @@ class DeviceService(WorkflowExecution):
             status = self._read_status(read_status, sample)
             if status is not None:
                 sample.save(status)
+                if self.server.progress and not self.server.progress.closed:
+                    self.server.observe_job(RobotStatus(**status))
                 self._poll_reply(connection, sample.for_request(include_plan_id))
         finally:
             if polling:
@@ -863,10 +1015,13 @@ class DeviceService(WorkflowExecution):
             return
         try:
             if self.path in TASK_SUBMISSIONS:
-                if self.path == "/api/tasks/program-15":
+                if self.path in PROGRAM_SHORTCUTS:
+                    program_id = PROGRAM_SHORTCUTS[self.path]
                     if payload.keys() - {"confirmed", "request_id", "callback_url", "force_calibration"}:
-                        raise ValueError("程序 15 专用接口仅接受 confirmed、request_id、callback_url 和 force_calibration")
-                    payload = {**payload, "kind": "program", "program_id": 15}
+                        raise ValueError(
+                            f"程序 {program_id} 专用接口仅接受 confirmed、request_id、callback_url 和 force_calibration"
+                        )
+                    payload = {**payload, "kind": "program", "program_id": program_id}
                 task = queue.submit(payload)
                 self._json(
                     HTTPStatus.ACCEPTED,
@@ -1032,6 +1187,8 @@ class DeviceService(WorkflowExecution):
             return
         if action == "stop":
             queue.pause()
+            if self.server.progress:
+                self.server.progress.end_unconfirmed("已停止程序，工件结果需核对")
             workflow = self.server.workflow
             assert workflow is not None
             workflow.invalidate_completion()
@@ -1152,10 +1309,7 @@ class DeviceService(WorkflowExecution):
             connection.controller.disconnect()
         connection = Connection(connection.id + 1, connection.controller, connection.allow_start)
         self.server.connection = connection
-        self._json(
-            HTTPStatus.OK,
-            {"ok": True, "config": self.server.endpoint_config(connection), "status": None},
-        )
+        self._json(HTTPStatus.OK, {"ok": True, "config": self.server.endpoint_config(connection), "status": None})
 
     def _start(self, connection: Connection, payload: dict) -> None:
         controller = connection.controller
@@ -1484,14 +1638,7 @@ class DeviceService(WorkflowExecution):
             connection.controller.disconnect()
         next_connection = AgvConnection(connection.id + 1, connection.controller)
         self.server.agv_connection = next_connection
-        self._json(
-            HTTPStatus.OK,
-            {
-                "ok": True,
-                "config": self.server.endpoint_config(next_connection),
-                "status": None,
-            },
-        )
+        self._json(HTTPStatus.OK, {"ok": True, "config": self.server.endpoint_config(next_connection), "status": None})
 
     def _agv_navigate(self, connection: AgvConnection, payload: dict) -> None:
         controller = connection.controller

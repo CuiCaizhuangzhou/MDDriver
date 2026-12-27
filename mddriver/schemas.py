@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .programs import PROGRAMS
+from .programs import PROGRAM_SHORTCUTS, PROGRAMS
 
 
 class Doc(BaseModel):
@@ -135,7 +135,7 @@ class RobotWriteRequest(Doc):
 
 PROGRAM_INT2 = (
     "程序 2：0 关机 / 1 开机（默认 1）；程序 3、7、10：1–18；程序 4、5、8、9：标准盘 1–11；"
-    "程序 6：1–3；程序 11：1–2；程序 13、14：水盘 12–18。程序 15 不使用 int2。"
+    "程序 6：1–3；程序 11：1–2；程序 13、14：水盘 12–18。程序 15–17 不使用 int2。"
 )
 
 
@@ -152,7 +152,7 @@ class ProgramStartRequest(Doc):
         ...,
         ge=1,
         le=max(PROGRAMS),
-        description="程序 ID：1 IDLE、2 电源、3–11 取放盘、12 视觉拍照、13 放水盘到 Stage、14 从 Stage 取水盘、15 当前工位直接执行。",
+        description="程序 ID：1 IDLE、2 电源、3–11 取放盘、12 视觉拍照、13 放水盘到 Stage、14 从 Stage 取水盘、15 电机装配、16 导轨装配、17 背板锁付。",
     )
     int2: int | None = Field(None, description=PROGRAM_INT2)
     int3: int | None = Field(None, description="程序 12：1 开关机拍照（默认）/ 2 stage 放入检测。")
@@ -230,28 +230,33 @@ class AgvControlRequest(Doc):
 
 
 # ---------------------------------------------------------------------------------------------- task queue requests
-class Program15TaskRequest(Doc):
-    """在当前工位提交程序 15。沿用队列、设备联锁和标定逻辑，不写 IntIn2 或 IntIn3。"""
+class CurrentStationTaskRequest(Doc):
+    """提交路径指定的当前工位程序。沿用队列、设备联锁和标定逻辑，不写 IntIn2 或 IntIn3。"""
 
-    model_config = ConfigDict(json_schema_extra={"examples": [{"confirmed": True, "request_id": "program-15-001"}]})
+    model_config = ConfigDict(json_schema_extra={"examples": [{"confirmed": True, "request_id": "work-001"}]})
     confirmed: bool = Confirmed
     request_id: str | None = Field(None, min_length=1, max_length=128, description="幂等重试 ID。")
     callback_url: str | None = Field(None, description="可选，必须与服务端回调地址白名单完全匹配。")
     force_calibration: bool = Field(False, description="强制力控标定。")
 
 
+TaskKind = Literal["program", "home", "go_lm1", "go_lm2", "navigate", "vision"]
+
+
 class QueueTaskSubmitRequest(Doc):
-    """登记一条队列任务。kind 决定可用字段：program / home / navigate / vision。"""
+    """登记一条队列任务。go_lm1、go_lm2 固定前往对应工位，机械臂停稳后无需执行 IDLE。"""
 
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={"examples": [{"kind": "program", "confirmed": True, "program_id": 3, "int2": 2}]},
     )
-    kind: Literal["program", "home", "navigate", "vision"] = Field(..., description="任务类型。")
+    kind: TaskKind = Field(..., description="任务类型。")
     confirmed: bool = Confirmed
     request_id: str | None = Field(None, min_length=1, max_length=128, description="幂等重试 ID。")
     callback_url: str | None = Field(None, description="可选，必须与服务端回调地址白名单完全匹配。")
-    program_id: int | None = Field(None, ge=1, le=max(PROGRAMS), description="program / vision：程序 ID（vision 为 11 或 12）。")
+    program_id: int | None = Field(
+        None, ge=1, le=max(PROGRAMS), description="program / vision：程序 ID（vision 为 11 或 12）。"
+    )
     int2: int | None = Field(None, description=PROGRAM_INT2)
     int3: int | None = Field(None, description="程序 12：1 或 2。")
     force_calibration: bool | None = Field(None, description="强制力控标定。")
@@ -346,6 +351,7 @@ class HomeInfo(Reply):
 class ProgramsResponse(Reply):
     programs: list[ProgramInfo]
     home: HomeInfo | None = Field(None, description="仅流程模式返回。")
+    station_tasks: list[HomeInfo] | None = Field(None, description="去 LM1、去 LM2，仅流程模式返回。")
 
 
 class PlateInfo(Reply):
@@ -463,13 +469,60 @@ class CurrentTaskResponse(Reply):
 
 class QueuedTaskView(Reply):
     id: str
-    kind: Literal["program", "home", "navigate", "vision"]
+    kind: TaskKind
     parameters: dict[str, Any]
     state: Literal["queued", "running", "completed", "failed", "unknown", "cancelled"]
     message: str
 
 
+class JobProgressView(Reply):
+    task_id: str | None
+    program_id: Literal[15, 16, 17]
+    phase: Literal["waiting", "running", "paused", "attention", "stale", "finishing", "completed", "unknown"]
+    note: str
+    elapsed: int = Field(description="本轮已用秒数。")
+    first_output: int = Field(description="该程序首个 IntOut 编号。")
+    address: int = Field(description="首个 HR 十进制零基地址。")
+    io: list[int] | None = Field(description="原始点值，按 IntOut 编号递增。")
+    labels: list[str]
+    part: str
+    part_state: int | None
+    screw: int | None = Field(description="机器人钉号，从 0 开始。")
+    point: int | None = Field(description="螺钉序号，从 1 开始。")
+    total: int
+    action: str
+    action_index: int | None = Field(description="统一的螺钉动作索引 0–3。背板原始动作码 1–4 见 io。")
+    attempts: list[dict[str, Any]] = Field(description="本轮已关联的 E350 自动拧紧记录，含重试。")
+    finished: list[int] = Field(description="已拧完的序号，从 1 开始。")
+    passed: list[int] = Field(description="已核对合格的序号，从 1 开始。")
+
+
+class IoSample(Reply):
+    sampled_at: float
+    plan_id: int | None
+    running: bool
+    paused: bool
+    fault: bool
+    remote: bool
+    safety_ok: bool
+    outputs: dict[str, int] = Field(description="IntOut7–14 的有符号原始值，空闲时也保留。")
+
+
+class JobProgressResponse(Reply):
+    enabled: bool
+    job_progress: JobProgressView | None
+    read_only: bool = False
+    connected: bool | None = None
+    sample: IoSample | None = Field(None, description="监视页的最近一次稳定采样。离线或过期时为空。")
+
+
+class JobProgressDemo(Reply):
+    simulated: Literal[True]
+    frames: list[JobProgressView]
+
+
 class TaskQueueResponse(Reply):
+    job_progress: JobProgressView | None = Field(None, description="启用 --job-progress 后返回本轮或最近一轮作业进度。")
     paused: bool
     pause_reason: str | None
     active: QueuedTaskView | None
@@ -521,7 +574,7 @@ POST_MODELS: dict[str, tuple[type[BaseModel], int]] = {
     "/api/agv/navigate": (AgvNavigateRequest, 200),
     "/api/agv/control": (AgvControlRequest, 200),
     "/api/tasks": (QueueTaskSubmitRequest, 202),
-    "/api/tasks/program-15": (Program15TaskRequest, 202),
+    **dict.fromkeys(PROGRAM_SHORTCUTS, (CurrentStationTaskRequest, 202)),
     "/api/tasks/reorder": (TaskReorderRequest, 200),
     "/api/tasks/cancel": (TaskCancelRequest, 200),
     "/api/tasks/pause": (EmptyObjectRequest, 200),

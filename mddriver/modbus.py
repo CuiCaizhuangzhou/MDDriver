@@ -50,20 +50,18 @@ class ModbusClient:
         timeout: float,
         *,
         trace_packet: Callable[[bool, bytes], bytes] | None = None,
+        read_only: bool = False,
     ):
         self.host = host
         self.port = port
         self.unit_id = unit_id
-        self._client = _ShutdownTcpClient(
-            host, port=port, timeout=timeout, retries=0, trace_packet=trace_packet
-        )
+        self._read_only = read_only
+        self._client = _ShutdownTcpClient(host, port=port, timeout=timeout, retries=0, trace_packet=trace_packet)
 
     def __enter__(self) -> ModbusClient:
         if self._client.connected:
             raise ModbusError("Modbus TCP 连接已经打开")
-        message = (
-            f"Modbus TCP 连接失败（{self.host}:{self.port}，Unit ID {self.unit_id}）"
-        )
+        message = f"Modbus TCP 连接失败（{self.host}:{self.port}，Unit ID {self.unit_id}）"
         try:
             connected = self._client.connect()
         except (ModbusException, OSError) as error:
@@ -93,9 +91,7 @@ class ModbusClient:
     def read_coils(self, address: int, count: int) -> tuple[bool, ...]:
         self._validate_range(address, count, maximum_count=2000)
         with self._request(0x01, address, count):
-            reply = self._client.read_coils(
-                address, count=count, device_id=self.unit_id
-            )
+            reply = self._client.read_coils(address, count=count, device_id=self.unit_id)
             self._require_response(reply, 0x01)
             if len(reply.bits) != ((count + 7) // 8) * 8:
                 raise ModbusError("读取线圈的响应位数不匹配")
@@ -104,9 +100,7 @@ class ModbusClient:
     def read_holding(self, address: int, count: int) -> tuple[int, ...]:
         self._validate_range(address, count, maximum_count=125)
         with self._request(0x03, address, count):
-            reply = self._client.read_holding_registers(
-                address, count=count, device_id=self.unit_id
-            )
+            reply = self._client.read_holding_registers(address, count=count, device_id=self.unit_id)
             self._require_response(reply, 0x03)
             if len(reply.registers) != count:
                 raise ModbusError("读取保持寄存器的响应字数不匹配")
@@ -118,9 +112,7 @@ class ModbusClient:
         if any(type(value) is not bool for value in values):
             raise ValueError("线圈值必须为布尔值")
         with self._request(0x0F, address, count):
-            reply = self._client.write_coils(
-                address, list(values), device_id=self.unit_id
-            )
+            reply = self._client.write_coils(address, list(values), device_id=self.unit_id)
             self._require_response(reply, 0x0F)
             if reply.address != address or reply.count != count:
                 raise ModbusError("写线圈应答的起始地址或数量不匹配")
@@ -141,27 +133,20 @@ class ModbusClient:
         if any(type(word) is not int or not 0 <= word <= 0xFFFF for word in words):
             raise ValueError("寄存器字必须是 0 至 65535 的整数")
         with self._request(0x10, address, count):
-            reply = self._client.write_registers(
-                address, list(words), device_id=self.unit_id
-            )
+            reply = self._client.write_registers(address, list(words), device_id=self.unit_id)
             self._require_response(reply, 0x10)
             if reply.address != address or reply.count != count:
                 raise ModbusError("写入响应的寄存器起始地址或数量不匹配")
 
     @contextmanager
     def _request(self, function: int, address: int, count: int) -> Generator[None, None, None]:
+        if self._read_only and function != 0x03:
+            raise ModbusError("只读采集仅允许 FC03")
         try:
             if not self._client.connected:
                 raise ModbusError("Modbus TCP 连接未打开")
             yield
-        except (
-            ModbusError,
-            ModbusException,
-            OSError,
-            StructError,
-            ValueError,
-            IndexError,
-        ) as error:
+        except (ModbusError, ModbusException, OSError, StructError, ValueError, IndexError) as error:
             message = (
                 f"Modbus 0x{function:02X} 请求失败（地址 {address}，数量 {count}，"
                 f"Unit ID {self.unit_id}).{_error_text(error)}"
@@ -174,15 +159,11 @@ class ModbusClient:
     def _require_response(self, reply: ModbusPDU, function: int) -> None:
         if not isinstance(reply, ModbusPDU):
             raise ModbusError("Modbus 响应缺失或格式无效")
-        expected_function = (
-            (function | 0x80) if isinstance(reply, ExceptionResponse) else function
-        )
+        expected_function = (function | 0x80) if isinstance(reply, ExceptionResponse) else function
         if reply.function_code != expected_function or reply.dev_id != self.unit_id:
             raise ModbusError("Modbus 响应功能码或站号不匹配")
         if isinstance(reply, ExceptionResponse):
-            raise ModbusResponseError(
-                f"控制器返回 Modbus 异常码 0x{reply.exception_code:02X}"
-            )
+            raise ModbusResponseError(f"控制器返回 Modbus 异常码 0x{reply.exception_code:02X}")
 
     @staticmethod
     def _validate_range(address: int, count: int, maximum_count: int) -> None:

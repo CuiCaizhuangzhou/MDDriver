@@ -41,6 +41,7 @@ class _FlexivModel:
         self.clear_feedback_on_finish = False
         self.motor_on = False
         self.plan_id = 0
+        self.progress = (0,) * 8  # IntOut7–14, replaced as a snapshot by simulated robot programs
         self.last_route: int | None = None
         self.control_word = 0
         self.coils: dict[int, bool] = {}
@@ -66,7 +67,7 @@ class _FlexivModel:
         return [(address, values) for fc, address, values in self.write_log if fc == 0x10]
 
     def read_holding(self, address: int, count: int) -> list[int] | ExcCodes:
-        if address < STATUS_ADDRESS or count < 1 or address + count > STATUS_ADDRESS + STATUS_REGISTER_COUNT:
+        if address < STATUS_ADDRESS or count < 1 or address + count > STATUS_ADDRESS + STATUS_REGISTER_COUNT + 28:
             return ExcCodes.ILLEGAL_ADDRESS
         with self._lock:
             self.reads.append((0x03, address, count))
@@ -88,6 +89,9 @@ class _FlexivModel:
             for bit in self.vision_bits:
                 feedback[bit // 16] |= 1 << (bit % 16)
             feedback.extend([self.plan_id & 0xFFFF, (self.plan_id >> 16) & 0xFFFF])
+            feedback.extend([0] * 12)  # IntOut1–6
+            for value in self.progress:
+                feedback.extend([value & 0xFFFF, (value >> 16) & 0xFFFF])
             offset = address - STATUS_ADDRESS
             return feedback[offset : offset + count]
 
@@ -121,7 +125,8 @@ class _FlexivModel:
             return ExcCodes.ILLEGAL_ADDRESS
         with self._lock:
             self._finish_if_due()
-            return [self.coils.get(address + offset, False) for offset in range(count)]
+            # Explicit coil values can differ from the simulated holding-register image.
+            return [self.coils.get(bit, bit in self.vision_bits) for bit in range(address, address + count)]
 
     def write_coil(self, address: int, value: bool) -> ExcCodes | None:
         if not 0 <= address <= 0xFFFF:

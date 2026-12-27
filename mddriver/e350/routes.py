@@ -16,10 +16,20 @@ from . import drive, events, parameters
 STATIC = Path(__file__).with_name("static")
 
 
-def render_panel(template: Path) -> HTMLResponse:
+def render_panel(template: Path, *, io_read_only: bool = False) -> HTMLResponse:
     """Use the same controls and device bindings on the workbench and the manual page."""
-    panel = (STATIC / "panel.html").read_text(encoding="utf-8")
-    html = template.read_text(encoding="utf-8").replace("<!-- E350_PANEL -->", panel)
+    html = template.read_text(encoding="utf-8")
+    if io_read_only:
+        html = html.replace('<script src="/e350.js" type="module"></script>', "")
+        html = html.replace("<body>", "<body data-io-read-only>")
+        panel = (
+            '<article id="e350" class="card device-card"><div class="device-title"><h2>E350 电批</h2>'
+            '<span class="session-state">未连接</span></div>'
+            '<p class="device-note">只读采集期间，电批控制和自动握手已关闭。</p></article>'
+        )
+    else:
+        panel = (STATIC / "panel.html").read_text(encoding="utf-8")
+    html = html.replace("<!-- E350_PANEL -->", panel)
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
@@ -237,7 +247,20 @@ def mount_e350(app: FastAPI, runtime):
             raise HTTPException(403, "请通过管理接口读取")
         with service.monitor.lock:
             _, address, revision = service.target()
-            return {**service.monitor.sample(address, revision, unit or service.unit), "revision": revision}
+            sample = service.monitor.sample(address, revision, unit or service.unit)
+            task = sample.get("task")
+            if task:
+                # The raw driver code alone cannot confirm that the command reached its target.
+                last = (
+                    service.controller.state().get("result")
+                    if service.controller and sample["unit"] == service.unit
+                    else None
+                )
+                if last and all(task[key] == last[key] for key in ("number", "torque", "angle", "elapsed", "code")):
+                    sample = {**sample, "task": last}
+                elif task["code"] == 0:
+                    sample = {**sample, "task": {**task, "result": "驱动器码 0"}}
+            return {**sample, "revision": revision}
 
     @router.get("/parameters")
     def read_parameters(request: Request, group: str | None = None, task: int = Query(0, ge=0, le=15)):

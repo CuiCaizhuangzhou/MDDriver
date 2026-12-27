@@ -12,7 +12,10 @@ from http.client import HTTPConnection
 from pathlib import Path
 from socketserver import StreamRequestHandler, ThreadingTCPServer
 from threading import Thread
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from pymodbus.constants import ExcCodes
 
 from mddriver.config import RobotConfig
 from mddriver.e350 import drive, events
@@ -23,6 +26,7 @@ from mddriver.web import Connection, WebServer
 from tests.modbus_peer import FlexivSimulator
 from tests.test_e350_drive import Device
 from tests.test_fastapi_sse import wait_until
+from tests.test_stop_recheck import sample as agv_sample
 
 PAYLOAD = struct.pack(">HHIHH", 0, 712, 400, 581, 0)
 
@@ -50,17 +54,22 @@ class SimulatedE350(StreamRequestHandler):
                     device.values[drive.RPM] = device.values.get(0xE138 + ((count >> 4) & 15) * 100, 0)
                 if reg == drive.DI and count & 15 == 1:
                     task = (count >> 4) & 15
-                    device.values[drive.DO] = 1 if getattr(self.server, "running", False) else 2
+                    device.values[drive.DO] = (
+                        1 if getattr(self.server, "running", False) else getattr(self.server, "finish_do", 2)
+                    )
                     self.server.count = (self.server.count + getattr(self.server, "increment", 1)) % 2**32
                     self.server.result = struct.pack(
                         ">HHIHH",
                         getattr(self.server, "task", task),
-                        device.values[drive.TORQUE + task * 100],
+                        getattr(self.server, "result_torque", device.values[drive.TORQUE + task * 100]),
                         400,
                         581,
                         getattr(self.server, "result_code", 0),
                     )
                 self.wfile.write(raw)
+                continue
+            if reg in getattr(self.server, "unsupported", ()):
+                self.wfile.write(struct.pack(">HHHBBB", tx, 0, 3, unit, fn | 0x80, 2))
                 continue
             value = device.value(reg) % (1 << (16 * count))
             data = {drive.COUNT: struct.pack(">I", self.server.count), 0x20C8: self.server.result}.get(
@@ -107,6 +116,65 @@ class E350ApiTests(unittest.TestCase):
 
     def phase(self, phase):
         wait_until(lambda: self.auto.state()["phase"] == phase, timeout=5, message=f"未到达 {phase}")
+
+    def test_handshake_polls_both_coils_on_existing_session_despite_stale_hr204(self):
+        self.robot_fixture()
+        robot = self.server.connection.controller
+        session = robot._session
+        self.enterContext(patch.object(robot, "_client", side_effect=AssertionError("unexpected second connection")))
+        reads = self.enterContext(patch.object(session, "read_coils", wraps=session.read_coils))
+        self.model.vision_bits = {33}  # HR204 stays at 2 for the entire test.
+        self.model.coils.update({32: False, 33: False})
+        self.arm(pickup={"speed": -60, "limit": 150, "duration_ms": 2000})
+        wait_until(lambda: self.auto.state()["pickup_req"] is not None)
+        self.assertFalse(self.auto.state()["pickup_req"])
+        self.phase("ready")
+        self.assertFalse(self.device.writes)
+        self.model.coils[32] = True
+        self.phase("done")
+        self.assertTrue(self.auto.state()["req"])
+        self.assertTrue(self.auto.state()["ok"])
+        self.model.coils[32] = False
+        self.phase("ready")
+        self.model.coils[33] = True
+        wait_until(lambda: self.server.e350.controller.state().get("rpm") == -60)
+        self.model.coils[33] = False
+        self.phase("done")
+        self.assertTrue(self.auto.state()["pickup_ok"])
+        self.assertIs(robot._session, session)
+        self.assertGreaterEqual(reads.call_count, 3)
+        self.assertEqual({c.args for c in reads.call_args_list}, {(32, 2)})
+
+    def test_tightening_only_ignores_coil_33_and_never_falls_back_on_fc01_error(self):
+        self.robot_fixture()
+        self.model.coils[33] = True
+        self.arm()
+        self.phase("ready")
+        self.assertIs(self.auto.state()["req"], False)
+        self.assertIsNone(self.auto.state()["pickup_req"])
+        with patch.object(self.model, "read_coils", return_value=ExcCodes.ILLEGAL_ADDRESS):
+            self.model.vision_bits = {32}
+            self.phase("fault")
+        self.assertIsNone(self.auto.state()["req"])
+        self.assertFalse(self.device.writes)
+        self.assertEqual(self.model.write_log, [(5, 97, (0,)), (5, 98, (0,)), (5, 96, (0,))])
+
+    def test_pickup_coil_read_error_is_not_a_release_or_a_cached_request(self):
+        self.robot_fixture()
+        self.arm(pickup={"speed": -60, "limit": 150, "duration_ms": 2000})
+        self.phase("ready")
+        self.model.coils[33] = True
+        wait_until(lambda: self.server.e350.controller.state().get("rpm") == -60)
+        with patch.object(self.model, "read_coils", return_value=ExcCodes.ILLEGAL_ADDRESS):
+            self.phase("fault")
+        state = self.auto.state()
+        self.assertIsNone(state["req"])
+        self.assertIsNone(state["pickup_req"])
+        self.assertTrue(state["pickup_busy"])
+        self.assertFalse(state["pickup_done"])
+        self.assertFalse(state["pickup_ok"])
+        self.assertEqual(self.device.writes[-1], (drive.DI, drive.OFF))
+        self.assertTrue(self.server.connection.session_connected)
 
     def test_auto_handshake_waits_for_control_recovery_and_new_edges_without_a_browser(self):
         self.robot_fixture()
@@ -187,32 +255,114 @@ class E350ApiTests(unittest.TestCase):
         self.assertTrue(self.auto.state()["stopped"])
         self.assertEqual(self.device.writes, [(drive.DI, drive.OFF)])
 
-    def test_agv_rejection_keeps_handshake_without_replaying_high_request(self):
-        from types import SimpleNamespace
+    def test_pickup_does_not_query_agv_or_depend_on_its_session(self):
+        self.robot_fixture()
+        self.model.plan_id = 15
+        self.arm(pickup={"speed": -60, "limit": 150, "duration_ms": 2000})
+        self.phase("ready")
+        status = agv_sample(code=0, vx=-0.002)
+        status.speed["w"] = 0.001
+        read = Mock(return_value=status)
+        vehicle = SimpleNamespace(session_connected=True, controller=SimpleNamespace(read_status=read))
+        with patch.object(self.server, "agv_connection", vehicle):
+            self.model.coils[33] = True
+            wait_until(lambda: self.server.e350.controller.state().get("rpm") == -60 or read.called)
+            read.assert_not_called()
+            vehicle.session_connected = False
+            self.server.agv_connection = SimpleNamespace(session_connected=False)
+            with patch.object(self.model, "read_coils", wraps=self.model.read_coils) as polls:
+                wait_until(lambda: polls.call_count >= 2, timeout=1.5)
+            self.assertTrue(self.auto.state()["pickup_busy"])
+            self.model.coils[33] = False
+            self.phase("done")
+            self.assertEqual(self.model.write_log[-3:], [(5, 101, (1,)), (5, 99, (0,)), (5, 100, (1,))])
+            self.assertEqual(self.device.writes.count((drive.DI, 0x8008)), 1)
+            self.phase("ready")
+            self.model.coils[32] = True
+            self.phase("done")
+            self.assertEqual(self.model.write_log[-3:], [(5, 98, (1,)), (5, 96, (0,)), (5, 97, (1,))])
+            read.assert_not_called()
 
+    def test_pickup_ignores_pending_navigation_and_busy_agv_lock(self):
+        self.robot_fixture()
+        self.arm(pickup={"speed": -60, "limit": 150, "duration_ms": 2000})
+        self.phase("ready")
+        with patch.object(self.server.workflow, "navigation", object()), self.server.agv_operation:
+            self.model.coils[33] = True
+            wait_until(lambda: self.server.e350.controller.state().get("rpm") == -60, timeout=1.5)
+            self.model.coils[33] = False
+            self.phase("done")
+            self.assertTrue(self.auto.state()["pickup_ok"])
+
+    def test_pickup_stops_on_robot_plan_change_without_done(self):
+        self.robot_fixture()
+        self.arm(pickup={"speed": -60, "limit": 150, "duration_ms": 2000})
+        self.phase("ready")
+        self.model.coils[33] = True
+        wait_until(lambda: self.server.e350.controller.state().get("rpm") == -60)
+        self.model.plan_id += 1
+        self.phase("fault")
+        self.assertEqual(self.device.writes[-1], (drive.DI, drive.OFF))
+        self.assertTrue(self.auto.state()["pickup_busy"])
+        self.assertFalse(self.auto.state()["pickup_done"])
+        self.assertFalse(self.auto.state()["pickup_ok"])
+
+    def test_tightening_does_not_query_agv_or_depend_on_its_session(self):
+        self.robot_fixture()
+        self.gateway.running = True
+        self.arm(pickup={"speed": -60, "limit": 150, "duration_ms": 2000})
+        self.phase("ready")
+        status = agv_sample(code=0, vx=-0.001)
+        status.speed["w"] = 0.001
+        read = Mock(return_value=status)
+        vehicle = SimpleNamespace(session_connected=True, controller=SimpleNamespace(read_status=read))
+        with patch.object(self.server, "agv_connection", vehicle):
+            self.model.coils[32] = True
+            wait_until(lambda: self.device.values.get(drive.DO) == 1 or read.called)
+            read.assert_not_called()
+            vehicle.session_connected = False
+            self.server.agv_connection = SimpleNamespace(session_connected=False)
+            with patch.object(self.model, "read_coils", wraps=self.model.read_coils) as polls:
+                wait_until(lambda: polls.call_count >= 2, timeout=1.5)
+            self.assertTrue(self.auto.state()["busy"])
+            self.device.values[drive.DO] = 2
+            self.phase("done")
+            self.assertTrue(self.auto.state()["ok"])
+            self.assertFalse(self.auto.state()["busy"])
+            self.assertEqual(self.device.writes.count((drive.DI, drive.FORWARD)), 1)
+            self.model.coils[32] = False
+            self.phase("ready")
+            read.assert_not_called()
+
+    def test_tightening_ignores_pending_agv_navigation(self):
         self.robot_fixture()
         self.arm()
         self.phase("ready")
-        status = SimpleNamespace(speed={"is_stop": False}, emergency={"active": False}, navigation={"task_status": 0})
-        vehicle = SimpleNamespace(session_connected=True, controller=SimpleNamespace(read_status=lambda: status))
-        with patch.object(self.server, "agv_connection", vehicle), self.assertLogs(events.LOG, level="INFO") as logs:
-            self.model.vision_bits = {32}
-            self.phase("sync")
-            self.assertTrue(self.auto.state()["busy"])
-            self.assertTrue(self.server.e350.motion_blocked())
-            self.arm(action="disable", expected=409)
-            status.speed["is_stop"] = True
-            time.sleep(0.3)
-            self.assertTrue(self.auto.enabled)
-            self.assertEqual(self.device.writes, [])
-            self.model.vision_bits.clear()
-            self.phase("ready")
-            self.assertFalse(self.auto.state()["busy"])
-            self.model.vision_bits = {32}
+        with patch.object(self.server.workflow, "navigation", object()):
+            self.model.coils[32] = True
             self.phase("done")
-            self.assertEqual(self.device.writes.count((drive.DI, drive.FORWARD)), 1)
-        entry = next(json.loads(r.getMessage().removeprefix("E350 ")) for r in logs.records if "agv_interlock" in r.getMessage())
-        self.assertEqual((entry["stopped"], entry["emergency"], entry["navigation"]), (False, False, 0))
+            self.assertTrue(self.auto.state()["ok"])
+
+    def test_pickup_needs_new_edge_after_robot_safety_rejection(self):
+        self.robot_fixture()
+        self.model.emergency_healthy = False
+        self.arm(pickup={"speed": -60, "limit": 150, "duration_ms": 2000})
+        self.phase("ready")
+        self.model.coils[33] = True
+        self.phase("sync")
+        self.model.emergency_healthy = True
+        with patch.object(self.model, "read_coils", wraps=self.model.read_coils) as polls:
+            wait_until(lambda: polls.call_count >= 2, timeout=1.5)
+        self.assertFalse(self.device.writes)
+        self.assertFalse(self.auto.state()["pickup_busy"])
+        self.model.coils[33] = False
+        self.phase("ready")
+        self.model.coils[33] = True
+        wait_until(lambda: self.server.e350.controller.state().get("rpm") == -60)
+        self.model.coils[33] = False
+        self.phase("done")
+        self.assertTrue(self.auto.state()["pickup_ok"])
+        self.assertEqual(self.device.writes.count((drive.DI, 0x8008)), 1)
 
     def test_stop_during_verification_wins_over_enable(self):
         self.robot_fixture()
@@ -431,6 +581,145 @@ class E350ApiTests(unittest.TestCase):
         self.assertEqual((restarted.handshake.targets["angle"], restarted.handshake.timeout_ms), (3600, 3000))
         self.assertFalse(restarted.handshake.enabled)
 
+    def test_robot_tightening_records_each_completion_without_a_counter(self):
+        self.gateway.unsupported = {drive.COUNT}
+        self.gateway.increment = 0
+        self.gateway.count = 0
+        self.robot_fixture()
+        self.arm()
+        self.phase("ready")
+        for index, code in enumerate((0, 0, 1, 2, 3, 4, 5, 65535), 1):
+            self.gateway.result_code = code
+            self.gateway.finish_do = {1: 0x10, 2: 0x20}.get(code, 2)
+            self.model.coils[32] = True
+            self.phase("done")
+            self.assertEqual(self.model.write_log[-3:], [(5, 98, (int(code == 0),)), (5, 96, (0,)), (5, 97, (1,))])
+            self.assertEqual(self.auto.state()["ok"], code == 0)
+            self.model.coils[32] = False
+            self.phase("ready")
+            history = self.call("/e350/api/history")[1]
+            self.assertEqual(history["total"], index)
+            self.assertEqual(history["rows"][0]["code"], code)
+        self.assertEqual(history["ok"], 2)
+        self.assertEqual(history["missed"], 0)
+        self.assertEqual(self.device.writes.count((drive.DI, drive.FORWARD)), 8)
+
+    def test_job_progress_binds_automatic_attempts_by_task_and_screw(self):
+        from mddriver import agv
+        from mddriver.web import AgvConnection
+        from tests import fake_amr_sdk
+        from tests.seer_peer import SeerSimulator
+
+        self.enterContext(patch.object(agv, "_flexiv_amr", fake_amr_sdk))
+        vehicle = self.enterContext(SeerSimulator())
+        agv_controller = agv.AgvController(agv.AgvConfig(host="127.0.0.1", **vehicle.ports))
+        agv_controller.connect()
+        self.addCleanup(agv_controller.disconnect)
+        self.server.agv_connection = AgvConnection(44, agv_controller)
+        peer = self.enterContext(FlexivSimulator(run_seconds=60, plans_without_route=(17,)))
+        robot = RobotController(RobotConfig(host="127.0.0.1", port=peer.port))
+        robot.connect()
+        self.addCleanup(robot.disconnect)
+        self.server.connection = Connection(45, robot, True)
+        self.server.progress_enabled = True
+        self.model = peer.model
+        self.model.progress = (3, 1, 3, 5, 4, 3, 2, 3)
+        self.assertEqual(self.call("/e350/api/connection", self.settings())[0], 200)
+        self.auto = self.server.e350.handshake
+        self.addCleanup(self.auto.close)
+        self.arm(torque=500)
+        self.phase("ready")
+        code, receipt = self.call("/api/tasks/program-17", {"confirmed": True})
+        self.assertEqual(code, 202, receipt)
+        wait_until(lambda: self.model.running and self.server.progress is not None)
+        for screw, torque, passed in [(0, 410, False), *((i, 530, True) for i in range(6))]:
+            self.gateway.result_torque = torque
+            self.model.progress = (3, 1, 3, screw, 3, 3, 2, 3)
+            self.model.coils[32] = True
+            self.phase("done")
+            self.assertEqual(self.auto.state()["ok"], passed)
+            self.assertEqual(self.server.progress.view["passed"], list(range(1, screw + 1)))
+            self.model.progress = (3, 1, 3, screw, 4, 3, 2, 3)
+            self.model.coils[32] = False
+            self.phase("ready")
+            self.assertEqual(self.server.progress.view["passed"], list(range(1, screw + 1 + int(passed))))
+        with self.model._lock:
+            self.model._running_until = time.monotonic() - 1
+        wait_until(lambda: not self.server.task_queue.has_active)
+        view = self.call("/api/tasks")[1]["job_progress"]
+        self.assertEqual(view["task_id"], receipt["task"]["id"])
+        self.assertEqual(view["phase"], "completed")
+        self.assertEqual(view["passed"], [1, 2, 3, 4, 5, 6])
+        self.assertEqual([a["point"] for a in view["attempts"]], [1, 1, 2, 3, 4, 5, 6])
+        self.assertEqual([a["torque"] for a in view["attempts"][:2]], [0.410, 0.530])
+        self.assertEqual(view["attempts"][0]["result"], "扭矩不足")
+        self.assertEqual(view["attempts"][1]["target"], 0.5)
+        self.assertEqual({r for r in self.model.reads if r[0] == 3 and r[1] >= 220}, {(3, 238, 4)})
+
+    def test_robot_low_torque_overrides_normal_code_for_feedback_and_history(self):
+        self.robot_fixture()
+        self.arm(torque=500)
+        self.phase("ready")
+        for torque, passed in ((500, True), (69, False), (128, False), (499, False), (501, True)):
+            with self.subTest(torque=torque):
+                self.gateway.result_torque = torque
+                self.model.coils[32] = True
+                self.phase("done")
+                self.assertEqual(self.model.write_log[-3:], [(5, 98, (int(passed),)), (5, 96, (0,)), (5, 97, (1,))])
+                self.assertIs(self.auto.state()["ok"], passed)
+                if not passed:
+                    self.assertIn("扭矩不足", self.auto.state()["note"])
+                self.model.coils[32] = False
+                self.phase("ready")
+                history = self.call("/e350/api/history")[1]
+                row = history["rows"][0]
+                self.assertEqual((row["code"], row["torque"], row["target_torque"]), (0, torque / 1000, 0.5))
+                self.assertIs(row["ok"], passed)
+                self.assertEqual(row["result"], "正常" if passed else "扭矩不足")
+        self.assertEqual((history["total"], history["ok"]), (5, 2))
+
+    def test_robot_result_read_failure_never_reuses_last_success(self):
+        self.robot_fixture()
+        self.gateway.increment = 0
+        self.arm()
+        self.phase("ready")
+        self.model.coils[32] = True
+        self.phase("done")
+        self.assertTrue(self.auto.state()["ok"])
+        self.model.coils[32] = False
+        self.phase("ready")
+        self.gateway.unsupported = {0x20C8}
+        self.model.coils[32] = True
+        self.phase("done")
+        self.assertFalse(self.auto.state()["ok"])
+        self.assertIsNone(self.server.e350.controller.state()["result"])
+        self.assertEqual(self.store.query("")["total"], 1)
+        self.assertEqual(self.model.write_log[-3:], [(5, 98, (0,)), (5, 96, (0,)), (5, 97, (1,))])
+
+    def test_robot_history_error_is_visible_and_does_not_change_driver_result(self):
+        self.robot_fixture()
+        self.gateway.increment = 0
+        self.arm()
+        self.phase("ready")
+        with patch.object(self.store, "record_completion", side_effect=sqlite3.OperationalError("disk full")):
+            self.model.coils[32] = True
+            self.phase("done")
+        self.assertTrue(self.auto.state()["ok"])
+        self.assertIn("历史保存失败", self.auto.state()["note"])
+        self.assertEqual(self.store.query("")["total"], 0)
+
+    def test_robot_abnormal_output_cannot_pass_on_a_stale_normal_result(self):
+        self.robot_fixture()
+        self.gateway.increment = 0
+        self.gateway.finish_do = 0x10
+        self.arm()
+        self.phase("ready")
+        self.model.coils[32] = True
+        self.phase("done")
+        self.assertFalse(self.auto.state()["ok"])
+        self.assertIn("冲突", self.auto.state()["note"])
+        self.assertEqual(self.store.query("")["total"], 0)
+
     def test_robot_handshake_invalid_results_and_limits(self):
         self.robot_fixture()
         self.arm(0, expected=422)
@@ -448,15 +737,16 @@ class E350ApiTests(unittest.TestCase):
         self.assertFalse(self.auto.state()["ok"])
         self.assertEqual(self.device.writes, [])
         self.device.values[0xE157] = 500
-        for increment, task, code in ((0, 0, 0), (2, 0, 0), (1, 1, 0), (1, 0, 1)):
+        for increment, task, code, ok in ((0, 0, 0, True), (2, 0, 0, True), (0, 1, 0, False), (1, 0, 1, False)):
             self.model.vision_bits = set()
             self.phase("ready")
             self.gateway.increment, self.gateway.task, self.gateway.result_code = increment, task, code
             self.model.vision_bits = {32}
             self.phase("done")
-            self.assertFalse(self.auto.state()["ok"])
+            self.assertIs(self.auto.state()["ok"], ok)
             self.assertFalse(self.auto.state()["busy"])
         self.assertEqual(self.device.writes.count((drive.DI, drive.FORWARD)), 4)
+        self.assertEqual([r["code"] for r in self.store.query("")["rows"]], [1, 0, 0])
 
     def test_robot_handshake_timeout_and_withdrawal(self):
         self.robot_fixture()
@@ -651,7 +941,7 @@ class E350ApiTests(unittest.TestCase):
         self.server.e350.controller.worker.join(2)
         data = [json.loads(r.getMessage().removeprefix("E350 ")) for r in logs.records]
         rows = [r for r in data if r["trace"] == result["trace"]]
-        for event in ("request", "accepted", "first_heartbeat", "feedback", "counter", "recorded", "finished"):
+        for event in ("request", "accepted", "first_heartbeat", "feedback", "result", "recorded", "finished"):
             self.assertIn(event, [r["event"] for r in rows])
         for event in ("write_sent", "write_ack"):
             self.assertEqual(
@@ -763,22 +1053,34 @@ class E350ApiTests(unittest.TestCase):
 
     def test_defaults_are_prefilled_without_arming_and_saved_across_restart(self):
         info = self.call("/e350/api/status")[1]
-        self.assertEqual(info["defaults"], {
-            "pickup": {"speed": -200, "limit": 800, "duration_ms": 3000},
-            "entry_enabled": True,
-            "entry": {"speed": 200, "angle": 7200, "limit": 800},
-            "torque": 1400, "angle": 72000, "speed": 600, "free_duration_ms": 4000,
-            "bounds": {"torque_min_nm": "1.400", "torque_max_nm": "1.400", "max_rpm": 2000},
-        })
+        self.assertEqual(
+            info["defaults"],
+            {
+                "pickup": {"speed": -200, "limit": 800, "duration_ms": 3000},
+                "entry_enabled": True,
+                "entry": {"speed": 200, "angle": 7200, "limit": 800},
+                "torque": 1400,
+                "angle": 72000,
+                "speed": 600,
+                "free_duration_ms": 4000,
+                "bounds": {"torque_min_nm": "1.400", "torque_max_nm": "1.400", "max_rpm": 2000},
+            },
+        )
         self.assertIsNone(info["handshake"]["torque"])
         self.assertIsNone(info["handshake"]["pickup"])
         self.assertFalse(info["handshake"]["enabled"])
         code, info = self.call("/e350/api/connection", self.settings())
         self.assertEqual(code, 200)
         body = {
-            "action": "save", "revision": info["revision"], "torque": 900, "speed": 480, "angle": 18500,
-            "timeout_ms": 9000, "pickup": {"speed": -90, "limit": 450, "duration_ms": 2300},
-            "pickup_enabled": False, "manual_entry": {"speed": 145, "limit": 400, "angle": 4215},
+            "action": "save",
+            "revision": info["revision"],
+            "torque": 900,
+            "speed": 480,
+            "angle": 18500,
+            "timeout_ms": 9000,
+            "pickup": {"speed": -90, "limit": 450, "duration_ms": 2300},
+            "pickup_enabled": False,
+            "manual_entry": {"speed": 145, "limit": 400, "angle": 4215},
             "free_duration_ms": 1550,
         }
         code, saved = self.call("/e350/api/handshake", body)
@@ -806,7 +1108,9 @@ class E350ApiTests(unittest.TestCase):
         self.assertEqual(code, 200, result)
         self.assertEqual(result["defaults"], saved["defaults"])
         self.assertEqual(result["handshake"]["pickup"], body["pickup"])
-        code, result = self.call("/e350/api/handshake", {**legacy, "revision": result["revision"], "manual_entry": None})
+        code, result = self.call(
+            "/e350/api/handshake", {**legacy, "revision": result["revision"], "manual_entry": None}
+        )
         self.assertEqual(code, 200)
         self.assertFalse(result["defaults"]["entry_enabled"])
         self.assertEqual(result["defaults"]["entry"], body["manual_entry"])
@@ -817,7 +1121,11 @@ class E350ApiTests(unittest.TestCase):
         self.assertEqual(code, 200)
         original = self.server.e350.path.read_bytes()
         body = {
-            "action": "save", "revision": info["revision"], "torque": 900, "speed": 400, "angle": 18000,
+            "action": "save",
+            "revision": info["revision"],
+            "torque": 900,
+            "speed": 400,
+            "angle": 18000,
             "timeout_ms": 9000,
         }
         entry = {"speed": 150, "angle": 7000, "limit": 600}
@@ -841,8 +1149,23 @@ class E350ApiTests(unittest.TestCase):
         self.assertIn(b"e350-pause", manual)
         for page in (manual, self.call("/tasks")[1]):
             self.assertIn(b'src="/e350.js"', page)
-            for field in ("inspect", "tighten", "loosen", "free", "halt", "confirmBox", "history", "auto-save",
-                          "prepare", "setup-control", "min", "max", "entry-on", "pickup-speed", "duration"):
+            for field in (
+                "inspect",
+                "tighten",
+                "loosen",
+                "free",
+                "halt",
+                "confirmBox",
+                "history",
+                "auto-save",
+                "prepare",
+                "setup-control",
+                "min",
+                "max",
+                "entry-on",
+                "pickup-speed",
+                "duration",
+            ):
                 self.assertEqual(page.count(f'id="e350-{field}"'.encode()), 1)
             self.assertNotIn("模拟调试".encode(), page)
         self.assertIn('href="/e350/manual">手动调试'.encode(), self.call("/e350/history")[1])
@@ -1025,6 +1348,7 @@ class E350ApiTests(unittest.TestCase):
         self.assertEqual(self.call(url, self.settings())[0], 409)
 
     def test_tcp_inspect_tighten_record_and_stop(self):
+        self.gateway.increment = 0
         code, info = self.call("/e350/api/connection", self.settings())
         self.assertEqual(code, 200)
         self.assertFalse(info["idle"])
@@ -1136,6 +1460,19 @@ class E350ApiTests(unittest.TestCase):
         self.assertEqual(
             device.writes, [(0xE13A + 200, 360000), (0xE008, 65436), (0xE065, 6), (0xE01B, 3590), (0xE15F, 100)]
         )
+
+    def test_manual_torque_shortfall_uses_command_target_in_metrics_and_history(self):
+        self.enable()
+        self.command("inspect", task=0)
+        self.gateway.result_torque = 599
+        done = self.command("tighten", task=0, torque=600, speed=250)
+        self.assertEqual(done["status"], "拧紧扭矩不足")
+        self.assertIn("0.599", done["note"])
+        self.assertIn("0.600", done["note"])
+        self.assertEqual(self.call("/e350/api/metrics")[1]["task"]["result"], "扭矩不足")
+        history = self.store.query("")
+        self.assertEqual((history["total"], history["ok"]), (1, 0))
+        self.assertEqual(history["rows"][0]["target_torque"], 0.6)
 
     def test_nonzero_task_motion_and_system_commands(self):
         self.enable()

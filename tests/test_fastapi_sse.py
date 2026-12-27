@@ -28,6 +28,7 @@ from tests.seer_peer import SeerSimulator
 
 BIT_CONTINUE = 84  # coil of BitIn20
 EXPECTED_PATHS = {
+    "/api/job-progress", "/api/job-progress/demo/{program_id}",
     "/api/health", "/api/programs", "/api/plates", "/api/config", "/api/status", "/api/connection",
     "/api/programs/start", "/api/robot/control", "/api/agv/config", "/api/agv/status", "/api/agv/navigate",
     "/api/tasks", "/api/tasks/program-15", "/api/tasks/{task_id}", "/api/tasks/recover", "/api/preview/state",
@@ -106,7 +107,7 @@ class FastApiServerTests(unittest.TestCase):
         self.enterContext(patch.object(agv_module, "_flexiv_amr", fake_amr_sdk))
         inputs = Inputs(pause=5, stop=1)
         self.robot = self.enterContext(
-            FlexivSimulator(route_index=2, run_seconds=60, inputs=inputs, plans_without_route=(1, 2, 12, 15))
+            FlexivSimulator(route_index=2, run_seconds=60, inputs=inputs, plans_without_route=(1, 2, 12, 15, 16, 17))
         )
         self.vehicle = self.enterContext(SeerSimulator())
         self.hub = FakeCameraHub()
@@ -171,7 +172,8 @@ class FastApiServerTests(unittest.TestCase):
         wait_until(lambda: self.model.plan_id == plan_id and self.model.running, message=f"程序 {plan_id} 未运行")
 
     def end_plan(self):
-        with self.model._lock:
+        # The simulator sets running before the controller has read back the start acknowledgement.
+        with self.server.operation, self.model._lock:
             self.model._running_until = monotonic() - 1
 
     def coil(self, address):
@@ -193,7 +195,7 @@ class FastApiServerTests(unittest.TestCase):
             (path, item["post"]) for path, item in spec["paths"].items() if path.startswith("/api/") and "post" in item
         ]
         legacy = [(p, op) for p, op in posts if not p.startswith("/api/v1/")]
-        self.assertEqual(len(legacy), 22)
+        self.assertEqual(len(legacy), 24)
         for path in ("/api/connection/save", "/api/agv/connection/save"):
             self.assertIn(path, dict(legacy))
         for path, operation in legacy:
@@ -204,9 +206,12 @@ class FastApiServerTests(unittest.TestCase):
                 self.assertTrue(schema["properties"], path)
         start = dict(posts)["/api/programs/start"]["requestBody"]["content"]["application/json"]
         task = dict(posts)["/api/tasks"]["requestBody"]["content"]["application/json"]
-        self.assertEqual(start["schema"]["properties"]["program_id"]["maximum"], 15)
+        self.assertEqual(start["schema"]["properties"]["program_id"]["maximum"], 17)
         choices = task["schema"]["properties"]["program_id"]["anyOf"]
-        self.assertEqual([item["maximum"] for item in choices if item["type"] == "integer"], [15])
+        self.assertEqual([item["maximum"] for item in choices if item["type"] == "integer"], [17])
+        for program_id in (16, 17):
+            shortcut = dict(posts)[f"/api/tasks/program-{program_id}"]
+            self.assertIn(f"program_{program_id}_update", shortcut["callbacks"])
         shortcut = dict(posts)["/api/tasks/program-15"]
         self.assertIn("202", shortcut["responses"])
         self.assertIn("program_15_update", shortcut["callbacks"])
@@ -226,7 +231,9 @@ class FastApiServerTests(unittest.TestCase):
             path = folder / f"{name}.toml"
             if name == "robot":
                 example = (Path(__file__).resolve().parents[1] / "robot.example.toml").read_text()
-                path.write_text(example.replace("exclusive_control_word = true", "exclusive_control_word = true # original"))
+                path.write_text(
+                    example.replace("exclusive_control_word = true", "exclusive_control_word = true # original")
+                )
             else:
                 path.write_text('host = "127.0.0.2" # original\nstations = ["LM1", "LM4"]\n')
             original = path.read_bytes()
@@ -261,9 +268,9 @@ class FastApiServerTests(unittest.TestCase):
 
     def test_direct_running_program_blocks_connection_changes_on_both_devices(self):
         revision = self.api("GET", "/api/config")[1]["connection_id"]
-        code, data = self.api("POST", "/api/programs/start", {
-            "confirmed": True, "connection_id": revision, "program_id": 4, "int2": 1,
-        })
+        code, data = self.api(
+            "POST", "/api/programs/start", {"confirmed": True, "connection_id": revision, "program_id": 4, "int2": 1}
+        )
         self.assertEqual(code, 200, data)
         self.wait_plan(4)
         for prefix in ("/api", "/api/agv"):
@@ -439,6 +446,180 @@ class FastApiServerTests(unittest.TestCase):
         self.assertEqual([event["event"] for event in events], ["task.queued", "task.started", "task.completed"])
         self.assertEqual({event["task_id"] for event in events}, {task["id"]})
 
+    def test_assembly_programs_use_the_current_station_and_no_route_registers(self):
+        self.vehicle.model.current_station = "LM4"
+        for program_id in (16, 17):
+            with self.subTest(program_id=program_id):
+                path = f"/api/tasks/program-{program_id}"
+                body = {"confirmed": True, "request_id": f"assembly-{program_id}"}
+                self.assertEqual(self.api("POST", path, {**body, "program_id": 15})[0], 400)
+                code, receipt = self.api("POST", path, body)
+                self.assertEqual(code, 202, receipt)
+                generic = {**body, "kind": "program", "program_id": program_id}
+                self.assertEqual(self.api("POST", "/api/tasks", generic)[1]["task"]["id"], receipt["task"]["id"])
+                self.wait_plan(program_id)
+                self.end_plan()
+                wait_until(lambda url=receipt["status_url"]: self.api("GET", url)[1]["task"]["state"] == "completed")
+        self.assertEqual([w for w in self.model.writes if w[0] != 4], [(20, (16, 0)), (20, (17, 0))])
+        self.assertFalse(any(code == 3051 for code, _ in self.vehicle.model.commands))
+        self.assertFalse(any(address >= 220 for _, address, _ in self.model.reads))
+
+    def test_station_tasks_wait_for_stop_then_navigate_without_robot_writes(self):
+        stations = self.api("GET", "/api/programs")[1]["station_tasks"]
+        self.assertEqual(
+            stations,
+            [
+                {"kind": "go_lm1", "name": "去 LM1", "station": "LM1"},
+                {"kind": "go_lm2", "name": "去 LM2", "station": "LM2"},
+            ],
+        )
+        model = self.vehicle.model
+        model.current_station = "LM4"
+        with self.model._lock:
+            self.model.plan_id = 17
+            self.model._running_until = monotonic() + 60
+        for station in stations:
+            target = station["station"]
+            body = {"kind": station["kind"], "confirmed": True}
+            self.assertEqual(self.api("POST", "/api/tasks", {**body, "target_ids": ["LM6"]})[0], 400)
+            code, receipt = self.api("POST", "/api/tasks", body)
+            self.assertEqual(code, 202, receipt)
+            self.assertEqual(receipt["task"]["parameters"], {"target_ids": [target]})
+            if target == "LM1":
+                wait_until(lambda: "等待上一个" in self.api("GET", "/api/tasks")[1]["active"]["message"])
+                self.assertFalse(model.commands)
+                self.end_plan()
+            wait_until(lambda target=target: model.target_id == target)
+            self.assertEqual(self.api("GET", receipt["status_url"])[1]["task"]["state"], "running")
+            with model._lock:
+                model.current_station = target
+                model.task_status = 4
+                model.is_stop = True
+                model.vx = 0.0
+            wait_until(lambda url=receipt["status_url"]: self.api("GET", url)[1]["task"]["state"] == "completed")
+            # Already there: complete without sending either an IDLE program or another navigation.
+            code, again = self.api("POST", "/api/tasks", body)
+            self.assertEqual(code, 202, again)
+            wait_until(lambda url=again["status_url"]: self.api("GET", url)[1]["task"]["state"] == "completed")
+        self.assertEqual(sum(code == 3051 for code, _ in model.commands), 2)
+        self.assertEqual(self.model.write_log, [])
+        self.assertTrue(self.server.workflow.needs_calibration)
+
+    def test_station_task_rechecks_robot_before_dispatch_and_cannot_override_general_navigation(self):
+        vehicle = self.vehicle.model
+        vehicle.current_station = "LM4"
+        for kind in ("go_lm1", "go_lm2", "navigate"):
+            body = {"kind": kind, "confirmed": True, "require_idle": False}
+            self.assertEqual(self.api("POST", "/api/tasks", body)[0], 400)
+        workflow = self.server.workflow
+        original = workflow.prepare_navigation
+
+        def moving(robot, *args, **kwargs):
+            return original(replace(robot, running=True), *args, **kwargs)
+
+        with patch.object(workflow, "prepare_navigation", side_effect=moving):
+            code, receipt = self.api("POST", "/api/tasks", {"kind": "go_lm2", "confirmed": True})
+            self.assertEqual(code, 202)
+            wait_until(lambda: self.api("GET", receipt["status_url"])[1]["task"]["state"] == "failed")
+        self.assertEqual(vehicle.commands, [])
+        self.assertEqual(self.model.write_log, [])
+
+    def test_progress_demo_is_isolated_from_queue_and_devices(self):
+        before = self.api("GET", "/api/tasks")[1]
+        self.assertNotIn(b"md-workbench", self.request("GET", "/tasks")[2])
+        self.assertEqual(self.api("GET", "/api/job-progress"), (200, {"enabled": False, "job_progress": None}))
+        for program, count, failed, retry in (
+            (15, 2, [3, 0, 3], [3, 0, 2]),
+            (16, 3, [3, 1, 3], [3, 1, 2]),
+            (17, 6, [4, 4], [4, 3]),
+        ):
+            code, body = self.api("GET", f"/api/job-progress/demo/{program}")
+            self.assertEqual(code, 200)
+            self.assertTrue(body["simulated"])
+            frames = body["frames"]
+            ng = next(i for i, frame in enumerate(frames) if frame["phase"] == "attention")
+            self.assertEqual(frames[ng]["io"], failed)
+            self.assertEqual(frames[ng + 1]["io"], retry)
+            self.assertEqual(frames[ng + 2]["io"], failed)
+            self.assertEqual(frames[-1]["phase"], "completed")
+            self.assertEqual(len(frames[-1]["attempts"]), count + 1)
+            self.assertEqual(len({a["point"] for a in frames[-1]["attempts"] if a["ok"]}), count)
+        self.assertEqual(self.api("GET", "/api/job-progress/demo/14")[0], 422)
+        self.assertEqual(self.api("GET", "/api/tasks")[1], before)
+        self.assertFalse(self.model.write_log)
+        self.assertFalse(any(address >= 220 for _, address, _ in self.model.reads))
+
+    def test_progress_through_modbus_queue_stream_poll_and_repeated_run(self):
+        self.server.progress_enabled = True
+        self.model.progress = (3, 1, 3, 5, 4, 3, 2, 3)
+        stream = self.stream("/api/v1/events")
+        self.assertIsNone(stream.wait_for("snapshot")["queue"]["job_progress"])
+        for program in (16, 16, 15):
+            code, receipt = self.api("POST", f"/api/tasks/program-{program}", {"confirmed": True})
+            self.assertEqual(code, 202, receipt)
+            self.wait_plan(program)
+            task_id = receipt["task"]["id"]
+
+            def feedback(phase, expected_io=None, task_id=task_id):
+                data = stream.wait_for(
+                    "queue",
+                    lambda q: (
+                        (p := q.get("job_progress"))
+                        and p["task_id"] == task_id
+                        and p["phase"] == phase
+                        and (expected_io is None or p["io"] == expected_io)
+                    ),
+                )
+                return data["job_progress"]
+
+            def publish(part, screw, action, program=program):
+                self.model.progress = (
+                    (3, 1, 3, 5, 4, part, screw, action) if program == 16 else (part, screw, action, 5, 4, 3, 2, 3)
+                )
+
+            self.assertIsNone(feedback("waiting")["io"])
+            publish(0, 0, 0)
+            self.assertEqual(feedback("running")["io"], [0, 0, 0])
+            publish(4, 0, 0)
+            self.assertEqual(feedback("stale")["io"], [0, 0, 0])
+            publish(3, 1, 2)
+            live = feedback("running", [3, 1, 2])
+            self.assertEqual((live["screw"], live["point"], live["action_index"]), (1, 2, 2))
+            final = [3, 2 if program == 16 else 1, 3]
+            publish(*final)
+            self.assertEqual(feedback("stale", final)["passed"], [])
+            self.end_plan()
+            self.assertEqual(feedback("unknown")["passed"], [])
+            wait_until(lambda url=receipt["status_url"]: self.api("GET", url)[1]["task"]["state"] == "completed")
+            result = self.api("GET", "/api/tasks")[1]["job_progress"]
+            self.assertEqual(self.api("GET", "/api/job-progress")[1], {"enabled": True, "job_progress": result})
+            self.assertEqual(result, self.stream("/api/v1/events").wait_for("snapshot")["queue"]["job_progress"])
+            self.assertEqual((result["task_id"], result["phase"]), (task_id, "unknown"))
+        self.assertEqual({r for r in self.model.reads if r[1] >= 220}, {(3, 232, 6), (3, 242, 6)})
+        self.assertFalse(any(address >= 220 for _, address, _ in self.model.write_log))
+
+    def test_force_calibration_at_current_station_overrides_previous_calibration(self):
+        self.vehicle.model.current_station = "LM4"
+        # First start auto-calibrates. All remaining starts stay on that same station.
+        cases = (
+            (15, False, True),
+            (16, False, False),
+            (15, True, True),
+            (16, True, True),
+            (17, True, True),
+            (17, False, False),
+        )
+        for pid, force, expected in cases:
+            with self.subTest(program_id=pid, force=force):
+                body = {"confirmed": True, "force_calibration": force}
+                code, receipt = self.api("POST", f"/api/tasks/program-{pid}", body)
+                self.assertEqual(code, 202, receipt)
+                self.assertIs(receipt["task"]["parameters"]["force_calibration"], force)
+                self.wait_plan(pid)
+                self.assertIs(bool(self.model.control_word & (1 << 12)), expected)
+                self.end_plan()
+                wait_until(lambda url=receipt["status_url"]: self.api("GET", url)[1]["task"]["state"] == "completed")
+
     def test_repeated_program_15_timeout_records_ack_freezes_feedback_and_clears_on_recovery(self):
         arm = self.server.connection.controller
         arm.config = replace(arm.config, step_timeout=0.2)
@@ -488,7 +669,9 @@ class FastApiServerTests(unittest.TestCase):
         body = {"confirmed": True, "program_id": 15, "connection_id": config["connection_id"]}
         self.assertEqual(self.api("POST", "/api/programs/start", body)[0], 409)
         recover = {
-            "confirmed": True, "expected_order": [], "connection_id": config["connection_id"],
+            "confirmed": True,
+            "expected_order": [],
+            "connection_id": config["connection_id"],
             "agv_connection_id": self.api("GET", "/api/agv/config")[1]["connection_id"],
         }
         self.assertEqual(self.api("POST", "/api/tasks/recover", recover)[0], 200)
@@ -506,8 +689,9 @@ class FastApiServerTests(unittest.TestCase):
                 raise ModbusError("lost response")
 
         body = {"confirmed": True, "program_id": 15, "connection_id": self.server.connection.id}
-        with patch.object(ModbusClient, "write_holding", lose_ack), patch(
-            "mddriver.startup_diagnostics.LOG.info", side_effect=OSError("sink offline")
+        with (
+            patch.object(ModbusClient, "write_holding", lose_ack),
+            patch("mddriver.startup_diagnostics.LOG.info", side_effect=OSError("sink offline")),
         ):
             code, result = self.api("POST", "/api/programs/start", body)
         self.assertEqual((code, result["outcome"]), (502, "unknown"))
@@ -524,7 +708,12 @@ class FastApiServerTests(unittest.TestCase):
             self.model.plan_id = 15
             self.model.program_request = self.model.motor_on = True
             start = len(self.model.write_log)
-            body = {"confirmed": True, "program_id": 15, "force_calibration": True, "connection_id": self.server.connection.id}
+            body = {
+                "confirmed": True,
+                "program_id": 15,
+                "force_calibration": True,
+                "connection_id": self.server.connection.id,
+            }
             with self.assertLogs("mddriver.robot.startup") as logs:
                 code, result = self.api("POST", "/api/programs/start", body)
             self.assertEqual((code, result["outcome"]), (200, "started"))
@@ -559,10 +748,11 @@ class FastApiServerTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(self.api("POST", path, body)[0], 400)
         revision = self.api("GET", "/api/config")[1]["connection_id"]
-        for params in ({"int2": 1}, {"int3": 1}, {"program_id": 16}):
-            body = {"program_id": 15, "confirmed": True, **params}
-            self.assertEqual(self.api("POST", "/api/tasks", {**body, "kind": "program"})[0], 400)
-            self.assertEqual(self.api("POST", "/api/programs/start", {**body, "connection_id": revision})[0], 400)
+        for program_id in (15, 16, 17):
+            for params in ({"int2": 1}, {"int3": 1}, {"program_id": 18}):
+                body = {"program_id": program_id, "confirmed": True, **params}
+                self.assertEqual(self.api("POST", "/api/tasks", {**body, "kind": "program"})[0], 400)
+                self.assertEqual(self.api("POST", "/api/programs/start", {**body, "connection_id": revision})[0], 400)
         self.assertEqual(self.api("GET", "/api/tasks")[1]["pending"], [])
         self.assertEqual(self.model.write_log, [])
         self.assertEqual(self.vehicle.model.commands, [])

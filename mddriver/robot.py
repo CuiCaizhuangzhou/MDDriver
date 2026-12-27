@@ -16,6 +16,7 @@ from .config import (
     WriteItem,
     is_route_value,
 )
+from .job_progress import PROGRESS_END, PROGRESS_START, Reading, read_snapshot
 from .modbus import ModbusClient, ModbusError, ModbusResponseError
 
 # Application-side minimum dwell times after acknowledged writes (seconds).
@@ -56,13 +57,7 @@ def _int32_words(value: int) -> tuple[int, int]:
     return value & 0xFFFF, (value >> 16) & 0xFFFF
 
 
-def _check_status(
-    status: RobotStatus,
-    *,
-    idle: bool = True,
-    motor: bool = False,
-    clearing: bool = False,
-) -> None:
+def _check_status(status: RobotStatus, *, idle: bool = True, motor: bool = False, clearing: bool = False) -> None:
     if not status.safety_ok:
         raise StartRejected("机器人反馈急停未解除")
     if not status.remote:
@@ -80,8 +75,9 @@ def _rejected(message: str) -> dict:
 
 
 class RobotController:
-    def __init__(self, config: RobotConfig):
+    def __init__(self, config: RobotConfig, *, io_read_only: bool = False):
         self.config = config
+        self.io_read_only = io_read_only
         self._lock = Lock()
         self._session: ModbusClient | None = None
         self.blocked_reason: str | None = None
@@ -94,6 +90,8 @@ class RobotController:
 
     def _client(self) -> ModbusClient:
         config = self.config
+        if self.io_read_only:
+            return ModbusClient(config.host, config.port, config.unit_id, config.io_timeout, read_only=True)
         return ModbusClient(config.host, config.port, config.unit_id, config.io_timeout)
 
     def _read(
@@ -102,39 +100,38 @@ class RobotController:
         config: RobotConfig | None = None,
         *,
         include_plan_id: bool = True,
+        monitor: bool = False,
     ) -> RobotStatus:
         outputs = asdict((config or self.config).outputs)
-        words = client.read_holding(STATUS_ADDRESS, STATUS_REGISTER_COUNT)
+        if self.io_read_only or monitor:
+            # Read the program, motion flags and progress together. Drop a torn sample.
+            length = PROGRESS_END - STATUS_ADDRESS
+            first = client.read_holding(STATUS_ADDRESS, length)
+            words = client.read_holding(STATUS_ADDRESS, length)
+            start = PROGRESS_START - STATUS_ADDRESS
+            if first[:STATUS_REGISTER_COUNT] != words[:STATUS_REGISTER_COUNT] or first[start:] != words[start:]:
+                words = words[:STATUS_REGISTER_COUNT]
+        else:
+            words = client.read_holding(STATUS_ADDRESS, STATUS_REGISTER_COUNT)
         registers = dict(
-            enumerate(words if include_plan_id else words[:-2], start=STATUS_ADDRESS)
+            enumerate(words if include_plan_id else words[: STATUS_REGISTER_COUNT - 2], start=STATUS_ADDRESS)
         )
         signals = {
-            name: bool(registers[STATUS_ADDRESS + bit // 16] & (1 << (bit % 16)))
-            for name, bit in outputs.items()
+            name: bool(registers[STATUS_ADDRESS + bit // 16] & (1 << (bit % 16))) for name, bit in outputs.items()
         }
         plan_id = None
         if include_plan_id:
             low, high = registers[OUTPUT_INT_BASE], registers[OUTPUT_INT_BASE + 1]
-            plan_id = int.from_bytes(
-                low.to_bytes(2, "little") + high.to_bytes(2, "little"),
-                "little",
-                signed=True,
-            )
+            plan_id = int.from_bytes(low.to_bytes(2, "little") + high.to_bytes(2, "little"), "little", signed=True)
         return RobotStatus(**signals, plan_id=plan_id, registers=registers)
 
-    def connect(
-        self, config: RobotConfig | None = None, *, include_plan_id: bool = True
-    ) -> RobotStatus:
+    def connect(self, config: RobotConfig | None = None, *, include_plan_id: bool = True) -> RobotStatus:
         if not self._lock.acquire(blocking=False):
             raise StartRejected("已有机器人操作进行中")
         try:
             current = self.config
             selected = config or current
-            if (selected.host, selected.port, selected.io_timeout) != (
-                current.host,
-                current.port,
-                current.io_timeout,
-            ):
+            if (selected.host, selected.port, selected.io_timeout) != (current.host, current.port, current.io_timeout):
                 raise StartRejected("会话的 TCP 目标已变化")
             client = self._session
             if client is not None and client.connected:
@@ -163,18 +160,12 @@ class RobotController:
         finally:
             self._lock.release()
 
-    def update_settings(
-        self, selected: RobotConfig, *, include_plan_id: bool = True
-    ) -> RobotStatus | None:
+    def update_settings(self, selected: RobotConfig, *, include_plan_id: bool = True) -> RobotStatus | None:
         if not self._lock.acquire(blocking=False):
             raise StartRejected("已有机器人操作进行中")
         try:
             current = self.config
-            if (selected.host, selected.port, selected.io_timeout) != (
-                current.host,
-                current.port,
-                current.io_timeout,
-            ):
+            if (selected.host, selected.port, selected.io_timeout) != (current.host, current.port, current.io_timeout):
                 raise StartRejected("修改 IP 或端口请先断开并重新连接")
             client = self._session
             if client is None or not client.connected:
@@ -219,12 +210,39 @@ class RobotController:
             session.close()
             raise
 
-    def read_status(self, *, include_plan_id: bool = True) -> RobotStatus:
+    def read_status(self, *, include_plan_id: bool = True, monitor: bool = False) -> RobotStatus:
         if not self._lock.acquire(blocking=False):
             raise StartRejected("启动握手进行中")
         try:
             with self._using_client() as client:
-                return self._read(client, include_plan_id=include_plan_id)
+                return self._read(client, include_plan_id=include_plan_id, monitor=monitor)
+        finally:
+            self._lock.release()
+
+    def read_job_progress(self, program: int) -> Reading | None:
+        """Optional telemetry on the existing session, never reconnect or write on a missed sample."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self.session_open:
+                with self._using_client() as client:
+                    return read_snapshot(client, program)
+        except ModbusError:
+            return None
+        finally:
+            self._lock.release()
+        return None
+
+    def read_status_with_coils(self, address: int, count: int) -> tuple[RobotStatus, tuple[bool, ...]]:
+        """Read robot state and live output coils under one lock on the connected session."""
+        if not self._lock.acquire(blocking=False):
+            raise StartRejected("启动握手进行中")
+        try:
+            if not self.session_open:
+                raise ModbusError("Modbus TCP 会话已断开，请重新连接机器人")
+            with self._using_client() as client:
+                status = self._read(client)
+                return status, client.read_coils(address, count)
         finally:
             self._lock.release()
 
@@ -322,15 +340,9 @@ class RobotController:
         self.blocked_reason = "控制结果未确认。请现场核对机器人及控制输入后恢复控制。"
         return RobotControlUnknown(f"{operation}结果未确认。{error}")
 
-    def _validate_start_routes(
-        self, config: RobotConfig, route_items: tuple[WriteItem, ...]
-    ) -> str | None:
-        reserved_regs = {config.input_int_base, config.input_int_base + 1} | set(
-            config.control_addresses
-        )
-        reserved_bits = {
-            bit for bit in asdict(config.inputs).values() if bit is not None
-        }
+    def _validate_start_routes(self, config: RobotConfig, route_items: tuple[WriteItem, ...]) -> str | None:
+        reserved_regs = {config.input_int_base, config.input_int_base + 1} | set(config.control_addresses)
+        reserved_bits = {bit for bit in asdict(config.inputs).values() if bit is not None}
         for item in route_items:
             if item.value_type in ("int", "float"):
                 span = {item.address, item.address + 1}
@@ -341,16 +353,12 @@ class RobotController:
                             f"HR {item.address}–{item.address + 1}）与工程 ID 或握手控制字冲突"
                         )
                     return (
-                        f"路由 {item.value_type} 地址 HR {item.address}–{item.address + 1} "
-                        "与工程 ID 或握手控制字冲突"
+                        f"路由 {item.value_type} 地址 HR {item.address}–{item.address + 1} 与工程 ID 或握手控制字冲突"
                     )
             else:
                 bit_index = item.bit_input_index
                 if bit_index is not None and bit_index in reserved_bits:
-                    return (
-                        f"路由 bool {bit_index}（BitIn{bit_index}，线圈 {item.address}）"
-                        "与启动握手控制位冲突"
-                    )
+                    return f"路由 bool {bit_index}（BitIn{bit_index}，线圈 {item.address}）与启动握手控制位冲突"
         return None
 
     def write_bit_input(self, bit: int, value: bool) -> None:
@@ -388,16 +396,8 @@ class RobotController:
                 status_dict: dict | None = None
                 with suppress(ModbusError):
                     status_dict = asdict(self._read(client))
-            addr_text = (
-                f"线圈 {item.address}"
-                if item.value_type == "bool"
-                else f"HR {item.address}–{item.address + 1}"
-            )
-            value_text = (
-                ("True (1)" if item.value else "False (0)")
-                if item.value_type == "bool"
-                else str(item.value)
-            )
+            addr_text = f"线圈 {item.address}" if item.value_type == "bool" else f"HR {item.address}–{item.address + 1}"
+            value_text = ("True (1)" if item.value else "False (0)") if item.value_type == "bool" else str(item.value)
             message = (
                 f"已通过 {function} 向 {item.value_type} {item.io_index}"
                 f"（{item.io_name} · {addr_text}）写入 {value_text}。"
@@ -425,20 +425,14 @@ class RobotController:
             self._lock.release()
 
     def start(
-        self,
-        route_value: int | None = None,
-        *,
-        routes: Sequence[WriteItem] | None = None,
-        plan_id: int | None = None,
+        self, route_value: int | None = None, *, routes: Sequence[WriteItem] | None = None, plan_id: int | None = None
     ) -> dict:
         if plan_id is not None and (not is_route_value(plan_id) or plan_id < 1):
             return _rejected("工程 ID 必须是正的 32 位整数")
         if routes is None:
             if not is_route_value(route_value):
                 return _rejected("路由值必须是有符号 32 位整数")
-            route_items: tuple[WriteItem, ...] = (
-                WriteItem("int", self.config.route_address, route_value),
-            )
+            route_items: tuple[WriteItem, ...] = (WriteItem("int", self.config.route_address, route_value),)
         else:
             route_items = tuple(routes)
             if not route_items:
@@ -586,9 +580,7 @@ class RobotController:
             }
 
         def unknown(message: str) -> dict:
-            self.blocked_reason = (
-                "控制结果未确认。请现场核对机器人及控制输入后恢复控制。"
-            )
+            self.blocked_reason = "控制结果未确认。请现场核对机器人及控制输入后恢复控制。"
             return result("unknown", f"{message}.{self.blocked_reason}")
 
         try:
@@ -604,9 +596,7 @@ class RobotController:
                         write(address, (0,))
                         control_words[address] = 0
                     set_bit(clear_error, True)
-                    current = wait_for(
-                        "清错反馈", lambda state: not state.fault, clearing=True
-                    )
+                    current = wait_for("清错反馈", lambda state: not state.fault, clearing=True)
                     set_bit(clear_error, False)
                     complete_step()
 
@@ -635,17 +625,10 @@ class RobotController:
                             )
                         else:
                             bit_index = item.bit_input_index
-                            if (
-                                bit_index is not None
-                                and (CONTROL_ADDRESS + bit_index // 16) in control_words
-                            ):
+                            if bit_index is not None and (CONTROL_ADDRESS + bit_index // 16) in control_words:
                                 set_bit(bit_index, bool(item.value))
                             else:
-                                write_coil(
-                                    item.address,
-                                    bool(item.value),
-                                    io_name=item.io_name,
-                                )
+                                write_coil(item.address, bool(item.value), io_name=item.io_name)
                     complete_step()
 
                     before_confirm = hold_inputs(_PLAN_SETUP, check_request=True)
@@ -653,11 +636,7 @@ class RobotController:
                     set_bit(inputs.validate, True)
                     echo = hold_inputs(_REPEAT_VALIDATE_HIGH if repeated else _VALIDATE_HIGH)
                     if echo.plan_id != config.plan_id:
-                        wait_for(
-                            "工程 ID 回读",
-                            lambda state: state.plan_id == config.plan_id,
-                            motor=True,
-                        )
+                        wait_for("工程 ID 回读", lambda state: state.plan_id == config.plan_id, motor=True)
                     set_bit(inputs.validate, False)
                     hold_inputs(_VALIDATE_LOW, check_id=True)
                     complete_step()
@@ -677,10 +656,7 @@ class RobotController:
                 except StartRejected:
                     for address, word in control_words.items():
                         keep = 0
-                        if (
-                            start_attempted
-                            and address == CONTROL_ADDRESS + inputs.allow_move // 16
-                        ):
+                        if start_attempted and address == CONTROL_ADDRESS + inputs.allow_move // 16:
                             keep = word & (1 << (inputs.allow_move % 16))
                         if keep != word:
                             write(address, (keep,))

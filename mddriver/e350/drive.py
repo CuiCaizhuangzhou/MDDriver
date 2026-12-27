@@ -275,6 +275,7 @@ class Controller:
                 status="处理中",
                 note="正在检查通信",
                 result=None,
+                history_error=False,
                 op=op,
                 source="manual",
                 trace=trace,
@@ -308,6 +309,7 @@ class Controller:
                 "status": "处理中",
                 "note": "核对机器人请求和电批配方",
                 "result": None,
+                "history_error": False,
             }
         self.run(op, {"current": True, **targets}, guard=guard)
         return self.state()
@@ -592,7 +594,11 @@ class Controller:
             if feedback != previous:
                 events.emit("feedback", outputs=do, rpm=rpm, fault=fault)
                 previous = feedback
-            if do & 0x34 or fault:
+            if do & 0x04 or fault:
+                raise ValueError("驱动器报告故障或锁付异常")
+            if do & 0x30:
+                if op == "tighten":
+                    return "驱动器报告浮锁或滑牙"
                 raise ValueError("驱动器报告故障或锁付异常")
             if op == "pickup":
                 if rotating and not rpm:
@@ -639,7 +645,7 @@ class Controller:
         release = op == "stop"
         uncertain = self.data["uncertain"]
         status, note = "未启动", ""
-        before = None
+        finish_outputs = 0
         task = self.data["task"]
         started = time.monotonic()
         phase = "prepare"
@@ -706,11 +712,6 @@ class Controller:
                     self.update(task=task)
                 self.update(note="核对驱动器参数")
                 duration = self.setup(link, op, body, guard=guard)
-                if op == "tighten":
-                    before = link.value(COUNT, 2)
-                    events.emit("baseline", counter=before, task=task)
-                    if store is not None and store.previous(self.limits["device"], link.unit) is None:
-                        store.commit(self.limits["device"], link.unit, before, time.time_ns() // 1000000)
                 self.idle(link, 1)
                 if body.get("current") and (self.data["aux"] >> 4) & 15 != task:
                     raise ValueError("当前槽位已变化，未启动")
@@ -735,6 +736,7 @@ class Controller:
                     note="正在监测驱动器",
                 )
                 note = self.watch(link, op, deadline, self.data["outputs"], guard)
+                finish_outputs = self.data["outputs"]
                 status = "动作结束"
         except Cancelled:
             expired = time.monotonic() >= self.expiry
@@ -772,29 +774,34 @@ class Controller:
                         self.update(pickup_ok=ok, fault=fault)
                         status = "认帽转动完成" if ok else "认帽异常"
                         events.emit("pickup_result", ok=ok, fault=fault)
-                    if before is not None and status == "动作结束":
+                    if op == "tighten" and status == "动作结束":
                         phase = "result"
                         status = "结果待核对"
-                        after = link.value(COUNT, 2)
-                        events.emit("counter", before=before, after=after)
-                        if after == (before + 1) % 2**32:
-                            payload = link.read(0x20C8, 6)
-                            result = decode_result(payload)
-                            verified = result["number"] == task and link.value(COUNT, 2) == after
-                            events.emit("result", verified=verified, **result)
-                            if verified:
-                                if store is not None:
-                                    phase = "record"
-                                    store.commit(
-                                        self.limits["device"],
-                                        link.unit,
-                                        (before + 1) % 2**32,
-                                        time.time_ns() // 1000000,
-                                        payload,
-                                    )
-                                    events.emit("recorded", counter=after, unit=link.unit)
-                                self.update(result=result)
-                                status = "拧紧" + result["result"]
+                        payload = link.read(0x20C8, 6)
+                        result = decode_result(payload, target_torque=body["torque"])
+                        outputs = finish_outputs | self.data["outputs"]
+                        error = None
+                        if result["number"] != task:
+                            error = "结果任务号与本次拧紧不符"
+                        elif outputs & 0x30 and result["code"] == 0:
+                            error = "锁付异常信号与正常结果码冲突"
+                        elif self.cancel.is_set() or outputs & 0x04:
+                            error = "停止请求或驱动器故障，结果未确认"
+                        events.emit("result", verified=error is None, **result)
+                        if error:
+                            note = error
+                        else:
+                            status = "拧紧" + result["result"]
+                            if result["code"] == 0 and not result["ok"]:
+                                note = f"实测 {result['torque']:.3f} N·m，目标 {result['target_torque']:.3f} N·m · 已确认停机"
+                            self.update(result=result)
+                            if store is not None:
+                                phase = "record"
+                                stamp = time.time_ns() // 1000000
+                                store.record_completion(
+                                    self.limits["device"], link.unit, stamp, payload, body["torque"]
+                                )
+                                events.emit("recorded", unit=link.unit, task=task, code=result["code"], ok=result["ok"])
                 elif guard:
                     # Even a rejected preflight may only yield DONE after a fresh idle check.
                     uncertain = True
@@ -807,7 +814,10 @@ class Controller:
                     self.ready_until = time.monotonic() + 60
             except Exception as exc:
                 events.emit("cleanup_error", phase=phase, error=type(exc).__name__)
-                if not uncertain:
+                if phase == "record":
+                    self.update(history_error=True)
+                    note += " · 拧紧历史保存失败"
+                elif not uncertain:
                     status, note = "结果待核对", "停机已确认，无法读取本次结果"
             finally:
                 if link:
